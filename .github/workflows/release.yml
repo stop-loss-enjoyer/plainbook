@@ -74,9 +74,11 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git binutils
           # the tool cache of the ubuntu-24.04 machine is mounted into the
-          # container, and the Python kept there asks for its newer glibc:
-          # setup-python is sent to a folder of the container's own
-          echo "AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache" >> "$GITHUB_ENV"
+          # container, and the Python kept there asks for its newer glibc.
+          # With it gone setup-python downloads the one built for 22.04; a
+          # folder named in AGENT_TOOLSDIRECTORY does not reach the action,
+          # since the runner sets that name itself for a container
+          rm -rf "${RUNNER_TOOL_CACHE:?}/Python"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag }}

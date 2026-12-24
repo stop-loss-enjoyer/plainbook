@@ -40,7 +40,7 @@ class TypedAndKept(_Base):
                 os.path.join(self.root, "journal", "trades")) else []:
             shutil.rmtree(store.trade_dir(self.root, name))
         self.S.drop_cache()
-        shutil.rmtree(os.path.join(self.root, store.TRASH), ignore_errors=True)
+        self.S.drop_folder(os.path.join(self.root, store.TRASH))
 
     def trash(self):
         base = os.path.join(self.root, store.TRASH)
@@ -163,6 +163,9 @@ class TypedAndKept(_Base):
         self.assertEqual(self.untouched(), 200)
         self.assertEqual(len(self.trash()), 4, self.trash())    # not the two of the system
         self.assertEqual(store.trash_list(self.root), [])       # and none is a record
+        # nothing is left aside to stand in the way of the next save
+        self.assertFalse(os.path.exists(shots + ".old"))
+        self.assertEqual(self.untouched(), 200)
 
     def test_pictures_left_aside_by_a_crash_come_back(self):
         folder = self.trade("2026-03-02-01-eurusd",

@@ -4043,6 +4043,20 @@ def keep_removed(record, folder, fresh):
             store.trash_shot(ROOT, os.path.basename(record), path)
 
 
+def drop_folder(path):
+    """Removes a folder of pictures whole. Windows does not delete a file
+    marked read-only, and a folder left behind for one such picture stood in
+    the way of the next save of its record."""
+    if os.name == "nt":
+        for base, _, names in os.walk(path):
+            for name in names:
+                try:
+                    os.chmod(os.path.join(base, name), 0o666)
+                except OSError:
+                    pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def swap_folder(fresh, folder):
     """Puts `fresh` where `folder` stands. The old one steps aside before the
     new one comes in and is removed only after, so a crash or a file held
@@ -4050,11 +4064,11 @@ def swap_folder(fresh, folder):
     and never in neither; a folder left aside by such a crash is put back."""
     old = folder + ".old"
     settle_shots(folder)
-    shutil.rmtree(old, ignore_errors=True)
+    drop_folder(old)
     if os.path.isdir(folder):
         os.replace(folder, old)
     os.replace(fresh, folder)
-    shutil.rmtree(old, ignore_errors=True)
+    drop_folder(old)
 
 
 def add_shots(record, prefix, sources):

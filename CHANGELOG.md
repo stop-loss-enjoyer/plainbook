@@ -100,6 +100,8 @@ What changed and why. Newest first.
   can add back. It was deleted at once.
 - **Pictures left aside by a crash are put back.** When the program was killed
   in the middle of a save, the next save of that record could lose them all.
+- **On Windows a picture marked read-only no longer stands in the way** of the
+  second save of its record.
 - **The form of a new trade says when a limit of the firm is reached** on the
   account picked. It refuses nothing.
 - **A max loss that only the open stops would reach says so**: **reached at
