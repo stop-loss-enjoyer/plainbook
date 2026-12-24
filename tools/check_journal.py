@@ -79,7 +79,7 @@ def main():
     for path, why in problems:
         print(f"CANNOT READ {path}: {why}")
     for path, why in replay:
-        print(f"NO R {path}: {why}")
+        print(f"LOOK AT {path}: {why}")
     for path, why in orphans:
         print(f"NO ACCOUNT {path}: {why}")
     read = ", ".join(f"{n} {name}" for name, n in counts.items())
@@ -88,7 +88,7 @@ def main():
         print(f"\n{read}; {n} record{'' if n == 1 else 's'} left out")
         return 1
     if replay or orphans:
-        print(f"\n{read}; every file reads, {len(replay)} with no R, "
+        print(f"\n{read}; every file reads, {len(replay)} to look at, "
               f"{len(orphans)} with no account")
         return 1
     print(f"clean: {read}, every file reads")

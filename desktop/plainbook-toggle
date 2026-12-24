@@ -6,8 +6,9 @@
 #
 # The window is found by the CLASS of the web app only: the class is built from
 # the HOST (brave-localhost__-Default), which is why the address here is
-# localhost and not 127.0.0.1, which keeps this window apart from other local
-# web apps. A web app on a name that ends in .localhost (plaindesk.localhost)
+# localhost and not 127.0.0.1, which keeps this window apart from web apps
+# opened on another host name; a second web app on localhost, whatever its
+# port, has the same class. A web app on a name that ends in .localhost (plaindesk.localhost)
 # has a class too that holds "localhost__", but after a dot and not after the
 # dash that the browser puts before the host, so "-localhost__" is what is
 # looked for here.

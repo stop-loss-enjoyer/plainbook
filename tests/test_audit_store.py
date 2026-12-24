@@ -20,7 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from plainbook import backup, reports, share, store
+from plainbook import backup, reports, share, stats, store
 from plainbook import html as H
 from plainbook.model import Account, Card, Trade, Week
 from plainbook.stats import Summary
@@ -337,6 +337,24 @@ class ReportNotUtf8Test(Scratch):
         with open(path + ".bak", "rb") as f:
             self.assertEqual(f.read(), original)
 
+    def test_a_second_unreadable_original_is_kept_as_well(self):
+        path = self.report()
+        folder = os.path.dirname(path)
+        originals = []
+        for text in ("caf\u00e9 one", "caf\u00e9 two", "caf\u00e9 one"):
+            with open(path, "wb") as f:
+                f.write(f"---\nperiod: 2026-03\n---\n\n{text}\n".encode("latin-1"))
+            with open(path, "rb") as f:
+                originals.append(f.read())
+            reports._keep_undecodable(path)
+            reports._keep_undecodable(path)      # again, nothing changed
+        kept = []
+        for name in sorted(n for n in os.listdir(folder) if ".bak" in n):
+            with open(os.path.join(folder, name), "rb") as f:
+                kept.append(f.read())
+        self.assertEqual(kept, originals[:2])
+        self.assertEqual(reports.existing(self.root), ["2026-03"])
+
     def test_a_readable_file_is_not_copied(self):
         path = reports.path(self.root, "2026-03")
         write(path, "---\nperiod: 2026-03\n---\n\nfine\n")
@@ -351,6 +369,16 @@ class ReportAtTheEdgeOfTheCalendarTest(Scratch):
         self.assertTrue(reports.is_period("0001-02"))
         with self.assertRaises(ValueError):
             reports.previous_period("0001-01")
+
+    def test_a_year_below_1000_makes_a_key_of_four_digits(self):
+        day = datetime(26, 11, 1)
+        self.assertEqual(stats.quarter(day), "0026-Q4")
+        # Python 3.10 prints %Y of it as 26
+        self.assertEqual(stats.period_key(day, "month"), "0026-11")
+        self.assertEqual(reports.period_of(day, "month"), "0026-11")
+        self.assertEqual(reports.period_months("0026-Q4"), ("0026-10", "0026-12"))
+        t = Trade(id="x", account="a", result="Win", closed=day)
+        self.assertEqual(stats.closing_months([t]), ["0026-11"])
 
     def test_a_report_file_for_year_one_is_passed_over(self):
         for name in ("0001-01.md", "2026-03.md"):

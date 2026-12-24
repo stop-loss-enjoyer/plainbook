@@ -23,9 +23,11 @@ import urllib.request
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from formpost import form_fields
 from plainbook import reports, stats, store
-from plainbook.model import Account, IdeaBlock, Plan, Playbook, Trade, Week
+from plainbook.model import Account, Card, IdeaBlock, Plan, Playbook, Trade, Week
 
 
 class Base(unittest.TestCase):
@@ -372,6 +374,7 @@ global.document = {querySelector: s =>
   s.startsWith('form[') ? form : {addEventListener(){}, value: 'a'},
   querySelectorAll: () => ({forEach(){}})};
 global.Proxy = Proxy;
+global.window = {addEventListener(){}};
 eval(src.replace(/show_risks\(\);\s*$/, '') + '; console.log(balance_of("a"))');
 """
 
@@ -419,6 +422,120 @@ class LiteAddresses(Base):
             {"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(code, 303, body)
         self.assertTrue(headers["Location"].startswith("/turned-off"), headers)
+
+
+class CopiedCards(Base):
+    """A card copied by hand reads under its file name and is named; its page
+    and its form have to open, or no save can put the header right."""
+
+    def check(self, folder, source, copy, action, field):
+        original = os.path.join(folder, source + ".md")
+        with open(original, "rb") as f:
+            before = f.read()
+        shutil.copyfile(original, os.path.join(folder, copy + ".md"))
+        kind = action.split("/")[1]
+        for page in (f"/{kind}/{copy}", f"/{kind}/{copy}/edit"):
+            code, html = self.answer(page)
+            self.assertEqual(code, 200)
+            self.assertNotIn("This record could not be read", html)
+            notice = html[html.index('class="notice"'):]
+            self.assertIn(f"{copy}.md", notice[:notice.index("</div>")])
+        fields = form_fields(html, action)
+        self.assertEqual(fields[field], [copy])
+        self.assertEqual(self.answer(action, fields)[0], 200)
+        with open(os.path.join(folder, copy + ".md"), encoding="utf-8") as f:
+            self.assertIn(copy, f.read().split("---")[1])
+        self.assertNotIn('class="notice"', self.answer(f"/{kind}/{copy}")[1])
+        with open(original, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(store.trash_list(self.root), [])
+
+    def test_a_copied_day_and_a_copied_week_open_and_save(self):
+        folder = os.path.join(self.root, "journal", "cards")
+        store.save_card(self.root, Card(day=datetime(2026, 3, 10), grade="B", focus="wait"))
+        store.save_week(self.root, Week(week="2026-W11", grade="B", focus="wait"))
+        self.check(folder, "2026-03-10", "2026-03-11", "/card/save", "date")
+        self.check(folder, "2026-W11", "2026-W12", "/week/save", "week")
+
+
+class YearsOutsideTheCalendar(Base):
+    def test_every_form_with_a_date_refuses_the_year_and_writes_nothing(self):
+        t = self.trade("2026-03-10-01-eurusd")
+        plan = {"title": "x", "pair": "EURUSD", "blocks": "1"}
+        close = {"result": "Win", "pnl": "1"}
+
+        def files():
+            return sorted(os.path.join(top, name) for top, _, names in
+                          os.walk(os.path.join(self.root, "journal")) for name in names)
+        before = files()
+        for year in ("0026", "0001", "9999"):
+            day = f"{year}-11-20"
+            for path, fields, what in (
+                    ("/new", self.trade_form(entry=day + "T10:00"), "entry date"),
+                    (f"/edit/{t.id}", self.trade_form(entry=day + "T10:00"), "entry date"),
+                    (f"/close/{t.id}", dict(close, exit=day + "T12:00"), "exit date"),
+                    ("/plan/new", dict(plan, **{"from": day}), "from"),
+                    ("/plan/new", dict(plan, **{"from": "2026-03-10", "until": day}), "until"),
+                    ("/note/new", {"title": "x", "date": day, "blocks": "1"}, "date"),
+                    ("/card/save", {"date": day, "grade": "A"}, None),
+                    ("/week/save", {"week": f"{year}-W20", "grade": "A"}, None)):
+                with self.subTest(path=path, year=year):
+                    code, html = self.answer(path, fields)
+                    self.assertEqual(code, 400)
+                    if what:
+                        self.assertIn(f"{what}: the year {year} is outside", html)
+            _, html = self.answer("/money/new", {"account": "broker", "kind": "fee",
+                                                 "amount": "5", "day": day})
+            self.assertIn(f"date: the year {year} is outside", html)
+        self.assertEqual(files(), before)
+        self.assertTrue(store.load_trade(self.root, t.id).is_open)
+
+    def test_a_file_with_such_a_year_still_loads_and_reports_open(self):
+        for year in (26, 1):
+            with self.subTest(year=year):
+                t = self.trade(f"2026-03-1{year % 10}-02-eurusd", opened=datetime(year, 1, 5, 10),
+                               result="Win", pnl=10.0, closed=datetime(year, 1, 5, 12),
+                               closed_time=True)
+                # Python 3.10 writes the year without its zeros, and no file does
+                file = os.path.join(store.trade_dir(self.root, t.id), "trade.md")
+                with open(file, encoding="utf-8") as f:
+                    text = f.read().replace(f"{t.opened:%Y}-01-05", f"{year:04d}-01-05")
+                with open(file, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(text)
+                self.S.drop_cache()
+                try:
+                    self.assertEqual(self.answer("/reports")[0], 200)
+                    self.assertEqual(self.S.journal(True).balance("broker"), 10010)
+                    if year == 26:
+                        self.assertEqual(self.answer("/stats?by=quarter")[0], 200)
+                        self.assertEqual(self.answer("/stats?by=month")[0], 200)
+                        for page in ("/?group=month", "/?group=quarter", "/?from=0026-01"):
+                            self.assertEqual(self.answer(page)[0], 200, page)
+                        self.S.reports.build(self.root, self.S.journal(True), "0026-Q1")
+                        self.assertEqual(self.answer("/report/0026-Q1")[0], 200)
+                finally:
+                    store.delete_trade(self.root, t.id)
+                    self.S.drop_cache()
+
+
+class NamesAndSizes(Base):
+    def test_an_account_file_with_capitals_is_said_to_exist(self):
+        store.save_account(self.root, Account(id="FTMO", start_balance=1))
+        self.S.drop_cache()
+        _, html = self.answer("/account/new", {"id": "ftmo", "start": "5"})
+        self.assertIn("account FTMO already exists", html)
+        self.assertNotIn("does not read", html)
+
+    def test_a_risk_without_end_writes_no_trade(self):
+        before = os.listdir(os.path.join(self.root, "journal", "trades")) if os.path.isdir(
+            os.path.join(self.root, "journal", "trades")) else []
+        for risk in ("9" * 400, "9" * 30 + "$", "1" + "0" * 18 + "%"):
+            with self.subTest(risk=risk[:12]):
+                code, html = self.answer("/new", self.trade_form(risk=risk))
+                self.assertEqual(code, 400)
+                self.assertIn("too large", html)
+        folder = os.path.join(self.root, "journal", "trades")
+        self.assertEqual(os.listdir(folder) if os.path.isdir(folder) else [], before)
 
 
 if __name__ == "__main__":

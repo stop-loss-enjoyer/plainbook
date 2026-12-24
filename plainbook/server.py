@@ -19,6 +19,7 @@ from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP
 import email.parser
 import email.policy
+import hashlib
 import http.server
 import io
 import json
@@ -99,16 +100,83 @@ def amount(j, x, account=None, signed=False):
     return f"{H.money(x, signed)} {H.sign(j.currency(account))}".rstrip()
 
 
+WORDS_OF = {"styles": lambda t: [t.style], "timeframes": lambda t: [t.entry_tf],
+            "execution": lambda t: t.execution}
+
+
+def list_words(kind):
+    """One of the lists of the trade form. A journal whose list was never
+    edited has the starting words and, after them, the words its trades use:
+    the starting words changed after 1.15.0, and a trader who had been picking
+    an old one goes on finding it."""
+    words = store.all_words(ROOT, kind)
+    if store.words_written(ROOT, kind):
+        return words
+    used = {w for t in journal().trades for w in WORDS_OF[kind](t) if w}
+    return words + sorted(used - set(words))
+
+
 def offered(kind, *own):
     """A list of the trade form, plus what the trade being edited carries.
 
     A word the owner took out of a list must not vanish from a trade that has
     it: the form sends back what it shows, so a checkbox that is not drawn is a
     deletion."""
-    words = store.all_words(ROOT, kind)
-    return words + [w for w in own if w and w not in words]
+    words = list_words(kind)
+    return words + [w for w in dict.fromkeys(own) if w and w not in words]
 
-_cache = {"journal": None, "signature": None, "checked": 0.0}
+_cache = {"journal": None, "signature": None, "checked": 0.0, "drops": 0}
+
+# One save at a time. The server answers every request on a thread of its own,
+# and a save reads a record, changes it and writes it whole, so two at once
+# lost one of the two: eight updates sent together left two in the file, and
+# two new trades took the same id and one folder. Reading needs no lock.
+_WRITES = threading.Lock()
+
+# The forms that write a record, as they were last sent: a digest of the
+# address and the body -> where the save led and what it wrote. The same bytes
+# sent again, by a double click or by Back and Save, are the same save and not
+# a second trade. A form is told from its twin by the token drawn into it, so
+# a form with no token is never taken for a repeat.
+_SENT = {}
+_SENT_MAX = 200
+
+
+def _sent_key(path, raw, data):
+    if not one(data, "token"):
+        return None
+    return hashlib.sha256(path.encode("utf-8") + b"\0" + raw).digest()
+
+
+def _remember(key, where, *records):
+    """`records` are the paths of what the save wrote. A folder answers for as
+    long as it stands, a file until it is changed: a form that adds to a
+    record names the file, or an update taken out in Edit and sent again
+    would be called saved and be nowhere."""
+    if key is None:
+        return
+    _SENT[key] = (where, [(r, _mark(r)) for r in records])
+    while len(_SENT) > _SENT_MAX:
+        del _SENT[next(iter(_SENT))]
+
+
+def _sent_before(key):
+    """Where the same form led the last time, or None when it was not sent or
+    when what it wrote does not stand any more."""
+    where, records = _SENT.get(key) or (None, ())
+    return where if all(m is not None and _mark(r) == m for r, m in records) else None
+
+
+def _mark(path):
+    """What tells a record from a later one under the same name: an id is
+    freed by a deletion, and the next record takes it."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    if os.path.isdir(path):
+        return (info.st_ino,)
+    return (info.st_ino, info.st_mtime_ns, info.st_size)
 
 
 def _stamp(entry):
@@ -156,27 +224,39 @@ def _signature(root):
     return tuple(sig)
 
 
+_CACHE_LOCK = threading.Lock()
+
+
 def journal(fresh=False):
     """The journal, read again from disk when a file under it has changed
     (the files are the source of truth), when a handler dropped the cache, or
     when `fresh` asks for it. The same object comes back while nothing moved,
     so a page that asks twice does not parse the journal twice."""
-    if (not fresh and _cache["journal"] is not None
-            and time.monotonic() - _cache.get("checked", 0.0) < 0.5):
-        return _cache["journal"]
+    # one look for all four: a save on another thread drops the cache between
+    # two looks, and a page would be drawn on None or keep what was dropped
+    with _CACHE_LOCK:
+        held, seen, checked, drops = (_cache["journal"], _cache["signature"],
+                                      _cache["checked"], _cache["drops"])
+    if not fresh and held is not None and time.monotonic() - checked < 0.5:
+        return held
     sig = _signature(ROOT)
-    _cache["checked"] = time.monotonic()
-    if fresh or _cache["journal"] is None or sig != _cache["signature"]:
+    now = time.monotonic()
+    if fresh or held is None or sig != seen:
         # the signature is taken before the read: a file that changes during
         # it shows up as a difference on the next call
-        _cache["journal"] = Journal.load(ROOT)
-        _cache["signature"] = sig
-    return _cache["journal"]
+        held = Journal.load(ROOT)
+    # a save that ended while this was read makes it old: it is good for the
+    # page that asked and is not kept for the next one, which would answer
+    # "no such trade" about a trade just opened
+    with _CACHE_LOCK:
+        if drops == _cache["drops"]:
+            _cache.update(journal=held, signature=sig, checked=now)
+    return held
 
 
 def drop_cache():
-    _cache["journal"] = None
-    _cache["checked"] = 0.0
+    with _CACHE_LOCK:
+        _cache.update(journal=None, checked=0.0, drops=_cache["drops"] + 1)
 
 
 # Plainbook Lite hides, it never deletes or migrates: the tabs and the
@@ -315,9 +395,9 @@ def apply_filters(j, q):
     since = (q.get("from") or [""])[0]
     until = (q.get("to") or [""])[0]
     if since:
-        trades = [t for t in trades if f"{t.opened:%Y-%m}" >= since]
+        trades = [t for t in trades if stats.month(t.opened) >= since]
     if until:
-        trades = [t for t in trades if f"{t.opened:%Y-%m}" <= until]
+        trades = [t for t in trades if stats.month(t.opened) <= until]
     return trades
 
 
@@ -423,7 +503,7 @@ def group_key(date, group):
         return stats.week(date)
     if group == "quarter":
         return stats.quarter(date)
-    return f"{date:%Y-%m}"
+    return stats.month(date)
 
 
 def group_label(key, group, sample):
@@ -691,16 +771,53 @@ def daily_limit_state(j, account, now=None):
     clock. Under it the floor of the most the account may lose, with the
     open risk taken off as well, the target, and the trading days. A tile
     turns amber at four fifths of a limit and red once one is reached."""
+    worst, lines = rule_lines(j, account, now)
+    cls = " over" if worst == 2 else " warn" if worst == 1 else ""
+    rule = ("", " rule-warn", " rule-over")
+    return cls, "".join(f'<div class="sub{rule[step]}">{esc(w)}</div>'
+                        for step, w in lines)
+
+
+def limit_notes(j, accounts):
+    """The lines of the limits already reached, an account a block, for the
+    form of a new trade: the script shows the one of the account picked.
+    Nothing is refused, the trade may be one the firm allows."""
+    notes = ""
+    for a in accounts:
+        reached = [w for step, w in rule_lines(j, j.accounts[a])[1] if step == 2]
+        if reached:
+            notes += (f'<div class="limit-note over" data-account="{esc(a)}" hidden>'
+                      '<div>A limit of this account is reached:</div>'
+                      + "".join(f'<div>{esc(w)}</div>' for w in reached)
+                      + '</div>')
+    return notes
+
+
+def rule_lines(j, account, now=None):
+    """(the worst step, [(step, line)]) of `daily_limit_state`: 2 for a limit
+    reached, 1 for one near, 0 for the rest."""
     if not account.has_rules:
-        return "", ""
+        return 0, []
     p = j.prop(account.id, now)
     a = account.id
-    lines, cls = [], ""
+    lines = []
+    # each line wears the colour of its own rule, by its place in the list:
+    # a daily limit reached does not paint the target and the days red
+    near = {}
 
     def level(used, limit):
         return 2 if used >= limit else 1 if used >= 0.8 * limit else 0
 
     worst = 0
+    # an account opened at 0 whose deposit is dated after its first trade: the
+    # percent of nothing is no limit, and it used to go without a word
+    unfunded = bool((account.daily_loss_percent or account.max_loss)
+                    and j.base(a) <= 0)
+    if unfunded:
+        near[len(lines)] = 1
+        lines.append("nothing to measure the rules from: no start balance, and "
+                     "no deposit dated on or before the first trade")
+        worst = 1
     d = p.daily
     if d.limit:
         parts = []
@@ -723,8 +840,10 @@ def daily_limit_state(j, account, now=None):
             words = "daily loss limit reached at the stops: " + words
         elif d.reached:
             words = "daily loss limit reached: " + words
+        near[len(lines)] = step
         lines.append(words)
-    if p.floor is not None:
+    # a plain trailing floor hangs from the highest balance and needs no base
+    if p.floor is not None and (not unfunded or account.max_loss_mode == "trailing"):
         words = (f"floor {amount(j, p.floor, a)} ({account.max_loss_mode}), "
                  f"{amount(j, p.floor_left, a)} above it")
         if p.at_risk:
@@ -733,6 +852,9 @@ def daily_limit_state(j, account, now=None):
         worst = max(worst, step)
         if p.balance <= p.floor:
             words = "max loss reached: " + words
+        elif step == 2:
+            words = "max loss reached at the stops: " + words
+        near[len(lines)] = step
         lines.append(words)
     if account.profit_target:
         share = 100.0 * max(0.0, p.made) / account.profit_target
@@ -741,13 +863,12 @@ def daily_limit_state(j, account, now=None):
                      + (" · made" if p.target_left == 0 else ""))
     if account.min_days:
         lines.append(f"trading days {p.days} of {account.min_days}")
-    if p.passed:
+    if p.passed and not unfunded:
         lines.append("every rule met: the target is made")
     if not p.zone_found:
         lines.append(f"the clock {account.zone} is unknown here, the day is counted "
                      f"on the journal's clock")
-    cls = " over" if worst == 2 else " warn" if worst == 1 else ""
-    return cls, "".join(f'<div class="sub">{esc(w)}</div>' for w in lines)
+    return worst, [(near.get(i, 0), w) for i, w in enumerate(lines)]
 
 
 def breakeven_form(t, back="", keep=""):
@@ -764,7 +885,7 @@ def breakeven_form(t, back="", keep=""):
                if undo else
                "the stop is at the entry: the risk of this trade is freed, "
                "the limits stop counting it")
-            + f'">{"Risk back" if undo else "Breakeven"}</button></form>')
+            + f'">{"Undo breakeven" if undo else "Breakeven"}</button></form>')
 
 
 def breakeven_chip(t):
@@ -860,7 +981,7 @@ def export_csv(j, trades):
                     "" if t.deviations is None else " ".join(map(str, t.deviations)),
                     "" if t.exit_deviations is None else " ".join(map(str, t.exit_deviations)),
                     "; ".join(f"{n}: {why}" for n, why in sorted(t.reasons.items())),
-                    *("" if getattr(t, a) is None else f"{getattr(t, a):.10g}"
+                    *(as_stored(getattr(t, a))
                       for a in ("entry_price", "stop_price", "target_price",
                                 "exit_price", "best_price", "worst_price")),
                     "" if r is None else f"{r:.4f}",
@@ -876,7 +997,7 @@ def home_page(q):
     if group not in dict(GROUPS):
         group = "week"
     s = stats.summary(j, trades)
-    styles = store.all_words(ROOT, "styles")
+    styles = list_words("styles")
     # a style of the list gets a tile once it has trades: a row of empty tiles
     # says nothing and pushes the ones that count off the screen
     traded = [name for name in styles if any(t.style == name for t in j.trades)]
@@ -887,7 +1008,8 @@ def home_page(q):
     tiles = (f'<div class="tiles">'
              + period_tile(j, unbounded, group)
              + f'<div class="tile"><div class="name">selection</div>'
-             f'<div class="value">{s.trades}</div><div class="sub">trades</div></div>'
+             f'<div class="value">{s.trades}</div>'
+             f'<div class="sub">{"trade" if s.trades == 1 else "trades"}</div></div>'
              # the styles come from the list on the Accounts tab: one added
              # or dropped there is added or dropped here as well
              + winrate_tile("winrate overall", None, j, trades)
@@ -1172,10 +1294,10 @@ def trade_page(trade_id, q):
     exit_shots = "".join(
         f'<img src="/shot/{U(t.id)}/{U(os.path.basename(s))}" alt="exit screenshot">'
         for s in t.exit_images)
-    conclusions = re.sub(r"!\[\]\(([^)]+)\)",
-                         lambda m: f'<img src="/shot/{U(t.id)}/'
-                                   f'{U(os.path.basename(m.group(1)))}" alt="screenshot">',
-                         esc(t.conclusions)).replace("\n", "<br>")
+    conclusions = _IMAGE_IN_TEXT.sub(
+        lambda m: f'<img src="/shot/{U(t.id)}/'
+                  f'{U(os.path.basename(m.group(1)))}" alt="screenshot">',
+        esc(t.conclusions)).replace("\n", "<br>")
 
     # the selection of the front page rides on every button, so that a form
     # answered from here lands back on the list the trade was opened from
@@ -1195,7 +1317,7 @@ def trade_page(trade_id, q):
                f'style="display:inline" onsubmit="{ask_delete}">'
                f'<button class="btn danger">Delete</button></form>')
     if not t.is_open:
-        # the way back from a close made by mistake, as Risk back is from
+        # the way back from a close made by mistake, as Undo breakeven is from
         # Breakeven: without it the trade had to be deleted and written again
         buttons = (f'<form method="post" action="/trade/{U(t.id)}/reopen{keep}" '
                    f'style="display:inline" onsubmit="{ask_reopen}">'
@@ -2319,10 +2441,19 @@ def equity_card(j, q, trades, selected, axis, since, until):
     n = len(drawn) if len(drawn) <= 3 else 2 if len(drawn) % 2 == 0 else 3
     width = (1368 - 16 * (n - 1)) // max(n, 1)
     height = 230 if n == 1 else 200
+    def curve(i, a):
+        def at(width, cid):
+            return equity_chart(j, a, trades, since, until, axis, height, cid, width)
+        if n > 1:
+            return at(width, f"acc-{i}")
+        # one curve is drawn as wide as the page, and on a narrow window its
+        # figures shrank with it past reading: a second drawing stands in there
+        return (f'<div class="chart-wide">{at(width, f"acc-{i}")}</div>'
+                f'<div class="chart-narrow">{at(680, f"acc-{i}-narrow")}</div>')
+
     charts = "".join(
-        f'<div><h3>{esc(j.accounts[a].name or a)}</h3>'
-        f'{equity_chart(j, a, trades, since, until, axis, height, f"acc-{i}", width)}'
-        f'</div>' for i, a in enumerate(drawn))
+        f'<div><h3>{esc(j.accounts[a].name or a)}</h3>{curve(i, a)}</div>'
+        for i, a in enumerate(drawn))
     if any(j.accounts[a].archived for a in j.accounts if a not in shown):
         legend += (' Archived accounts are not drawn; their trades stay in the '
                    'figures.')
@@ -2608,6 +2739,12 @@ _TOKEN = re.compile(r"^[0-9a-f]{16}\Z")
 FORM_SCRIPT = """
 // the token is set by a script further down the page, so read it when sending
 const token = () => document.body.dataset.token || '';
+// The pair field has no autocomplete only while it is typed in, or the
+// browser's own list would lie over the pair list. A form sent with Enter from
+// inside the field has no blur, and Back gives nothing back to a field that
+// was off when its page was left.
+document.addEventListener('submit', e => e.target.querySelectorAll('.picker input[name=pair]')
+  .forEach(p => { p.autocomplete = 'on'; }));
 // A screenshot is held in the form by its own hidden field: remove the node and
 // the field never reaches the server, so the picture leaves the trade. No
 // separate "delete" call is needed: the shots folder is rewritten whole from
@@ -2950,6 +3087,23 @@ function follow_account(selectName, inputName){
   });
 }
 follow_account('account', 'risk');
+// Back after a refused save puts the account and the figures back once the
+// scripts have run, and says nothing of it: what follows the account is drawn
+// again, and a risk typed by hand stays typed by hand
+window.addEventListener('pageshow', () => {
+  const sel = document.querySelector('[name=account]');
+  const input = document.querySelector('[name=risk]');
+  if (input && input.value !== String(risks[sel.value] ?? input.defaultValue)) delete input.dataset.auto;
+  show_limits();
+});
+function show_limits(){
+  const own = document.querySelector('[name=account]').value;
+  document.querySelectorAll('.limit-note').forEach(note => {
+    note.hidden = note.dataset.account !== own;
+  });
+}
+document.querySelector('[name=account]').addEventListener('change', show_limits);
+show_limits();
 """
 
 # the account of the trade itself is not offered a copy: its row goes away
@@ -2963,6 +3117,7 @@ function hide_own_row(){
 }
 document.querySelector('[name=account]').addEventListener('change', hide_own_row);
 hide_own_row();
+window.addEventListener('pageshow', hide_own_row);
 """
 
 
@@ -2999,14 +3154,14 @@ def duplicate_block(accounts, risks, names, taken=(), editing=False):
             f'<input type="checkbox" name="dup" value="{esc(a)}"> '
             f'{esc(names.get(a) or a)}</label></td>'
             f'<td class="num"><input type="text" name="dup_risk_{esc(a)}" inputmode="decimal" '
-            f'style="width:110px" value="{as_stored(risks.get(a, 1.0))}"></td>'
+            f'style="width:110px" value="{risk_input(risks.get(a, 1.0))}"></td>'
             f'<td class="caption risk-hint"></td></tr>')
     verb = "Save writes" if editing else "the journal writes"
     return f"""
 <details class="fold" style="margin-top:14px">
 <summary>Duplicate on other accounts
 <span class="caption">same idea and screenshots, a risk of its own on each</span></summary>
-<table style="width:auto"><thead><tr><th>account</th><th class="num">risk, % or money</th><th></th></tr></thead>
+<table style="width:auto"><thead><tr><th>account</th><th class="num">risk, % or money as 150$</th><th></th></tr></thead>
 <tbody>{rows}</tbody></table>
 <p class="caption" style="margin:8px 0 0">Tick an account and {verb}
 a copy of this trade there, with the risk set on its row. The risk starts at
@@ -3110,7 +3265,11 @@ def checklist_block(p, t=None):
            {r.number for r in p.rules} - set(t.deviations))
     named = any(x.name for x in p.setups)
     chosen = t.setup if own else ""
-    if named and chosen not in [x.name for x in p.setups]:
+    # a trade tied to the playbook later has no setup, and none is picked for
+    # it: the first one drawn checked went into the trade on any save
+    unknown = (own and t.deviations is None
+               and t.setup not in [x.name for x in p.setups])
+    if named and not unknown and chosen not in [x.name for x in p.setups]:
         chosen = p.setups[0].name
     setups = ""
     if named:
@@ -3134,7 +3293,8 @@ def checklist_block(p, t=None):
     note = ""
     if own and t.deviations is None:
         note = ('<p class="caption">The rules were not ticked for this trade. '
-                'Tick them now and the trade records them; leave them alone '
+                + ('Pick the setup and tick them now' if named else 'Tick them now')
+                + ' and the trade records them; leave them alone '
                 'and it stays as it is.</p>')
     style = esc(p.styles[0]) if p.styles else ""
     frame = "" if t is not None else frame_html(p)
@@ -3244,6 +3404,9 @@ def trade_form(t=None, token="", keep=""):
     if full and editing and t.playbook and t.playbook not in book_ids:
         book_ids.append(t.playbook)
         book_names[t.playbook] = f"{t.playbook} {t.playbook_version}".strip()
+    # picking a playbook sets its first style, so the menu has to hold it
+    book_styles = ([] if store.words_written(ROOT, "styles") else
+                   [b.styles[0] for b in books if b.styles])
     checklists = "".join(checklist_block(b, t if editing else None) for b in books)
 
     if editing and t.idea:
@@ -3321,10 +3484,11 @@ def trade_form(t=None, token="", keep=""):
 {dropzone("update", "the screenshots of the updates",
           [shot_in_zone(shots_base(t.id), src, "have_update")
            for src in conclusion_images(t.updates)], fixed=True)}</div>"""
-    return f"""<form method="post" action="{action}" data-last-risk="{esc(json.dumps(risks))}"
+    return f"""<form method="post" action="{action}" data-last-risk="{esc(json.dumps({a: risk_input(x) for a, x in risks.items()}))}"
  data-balances="{esc(json.dumps(risk_bases(j, t)))}"
  data-signs="{esc(json.dumps({a: H.SIGNS.get(j.currency(a).upper(), j.currency(a)) for a in accounts}))}">
 <input type="hidden" name="token" value="{esc(token)}">
+{held_field(store.trade_dir(ROOT, t.id)) if editing else ""}
 <input type="hidden" name="blocks" value="{count}">
 <div class="card"><h2>{title}</h2>
 <div class="fields">
@@ -3333,25 +3497,27 @@ def trade_form(t=None, token="", keep=""):
 <div class="field"><label>pair</label>
 <div class="picker">
 <input type="text" name="pair" value="{esc(t.pair if editing else "")}"
- placeholder="EURUSD" autocomplete="off" required>
+ placeholder="EURUSD" required
+ onfocus="this.autocomplete='off'" onblur="this.autocomplete='on'">
 <div class="options" hidden>{pair_options}</div></div></div>
 <div class="field"><label>direction</label>
 {select("direction", DIRECTIONS, t.direction if editing else "")}</div>
 <div class="field"><label>style</label>
-{select("style", offered("styles", t.style if editing else ""),
+{select("style", offered("styles", t.style if editing else "", *book_styles),
         t.style if editing else "")}</div>
 <div class="field"><label>entry TF</label>
 {select("entry_tf", offered("timeframes", t.entry_tf if editing else ""),
         t.entry_tf if editing else "", empty="-")}</div>
-<div class="field"><label>risk, % or money</label>
+<div class="field"><label>risk, % or money as 150$</label>
 <input type="text" name="risk" inputmode="decimal" style="width:110px"
- value="{as_stored(risk)}" placeholder="1 or 100$" required>
+ value="{risk_input(risk)}" placeholder="1 or 100$" required>
 <div class="caption risk-hint"></div></div>
 <div class="field"><label>entry</label>
 <input type="datetime-local" name="entry" value="{entry}"
  onclick="this.showPicker && this.showPicker()">
 {hour_unknown("entry", editing and not t.opened_time)}</div>
 {plan_fields}{note_field}</div>
+{"" if editing else limit_notes(j, accounts)}
 <p class="caption" style="margin:8px 0 0">execution: {checkboxes}</p>
 {price_fields(t, ("entry_price", "stop_price", "target_price"))}
 {duplicate}
@@ -3438,7 +3604,7 @@ function risk_parts(text){
   if (!m) return null;
   const unit = m[1] + m[3];
   if (/[-\u2212]/.test(unit)) return null;
-  return {number: parseFloat(m[2]), money: unit !== '' && unit !== '%'};
+  return {number: parseFloat(m[2]), money: unit !== '' && unit !== '%', bare: unit === ''};
 }
 function risk_percent(input, account){
   const p = risk_parts(input.value);
@@ -3471,6 +3637,11 @@ function show_risk(input, account){
   const out = input.closest('.field, tr').querySelector('.risk-hint');
   const p = risk_parts(input.value), b = balances[account];
   if (!p) { out.textContent = ''; return; }
+  const typed = input.value.replace(/\\s+/g, '');
+  if (/^\\D*[1-9]\\d{0,2},\\d{3}\\D*$/.test(typed) && (p.money || /,000\\D*$/.test(typed))) {
+    out.textContent = 'type it with no separator of thousands'; return;
+  }
+  if (p.bare && p.number > 100) { out.textContent = 'above 100%: add $ for money'; return; }
   if (!(b > 0)) { out.textContent = 'the account has no balance to measure against'; return; }
   out.textContent = p.money
     ? '= ' + percent_text(risk_percent(input, account)) + ' of ' + money_text(b, account)
@@ -3489,6 +3660,7 @@ const unknown_box = document.querySelector('[name=entry_unknown]');
 if (unknown_box) unknown_box.addEventListener('change', show_risks);
 document.querySelectorAll('[name^=dup_risk_]').forEach(input =>
   input.addEventListener('input', show_risks));
+window.addEventListener('pageshow', show_risks);
 show_risks();
 """
 
@@ -3502,6 +3674,9 @@ function tally(block){
     .filter(b => !b.closest('[hidden]'));
   const met = boxes.filter(b => b.checked).length;
   const out = block.querySelector('.tally');
+  if (block.querySelector('.setups') && !block.querySelector('.setups input:checked')) {
+    out.textContent = 'no setup picked'; return;
+  }
   if (!boxes.length) { out.textContent = ''; return; }
   out.textContent = met === boxes.length ? 'every rule met'
     : met + ' of ' + boxes.length + ' rules met, ' + (boxes.length - met) + ' not';
@@ -3556,6 +3731,16 @@ document.getElementById('checklist-card').addEventListener('change', e => {
   tally(block);
 });
 show_playbook();
+// Back after a refused save brings the radio back after the rules were drawn
+window.addEventListener('pageshow', () => {
+  document.querySelectorAll('#checklist-card .checklist').forEach(block => {
+    const picked = block.querySelector('.setups input:checked');
+    if (picked) block.querySelectorAll('.setup-rules').forEach(g => {
+      g.hidden = g.dataset.setup !== picked.value;
+    });
+  });
+  show_playbook();
+});
 """
 
 
@@ -3594,20 +3779,27 @@ def price_fields(t, names):
     Every form that edits a trade sends all of the ones it draws, and a
     field the owner empties is a price taken out."""
     shown = "".join(
-        f'<div class="field"><label>{PRICE_FIELDS[n][0]}</label>'
+        f'<div class="field"><label>'
+        f'{"stop, as planned" if n == "stop_price" else PRICE_FIELDS[n][0]}</label>'
         f'<input type="text" name="{n}" inputmode="decimal" style="width:120px" '
-        f'value="{"" if t is None or getattr(t, n) is None else f"{getattr(t, n):.10g}"}">'
+        f'value="{"" if t is None else as_stored(getattr(t, n))}">'
         f'</div>' for n in names)
     has = t is not None and any(getattr(t, n) is not None for n in names)
     what = ("the entry, the stop and the target" if "entry_price" in names
             else "the exit, and the best and the worst price while it ran")
+    # this is the plan, so a stop trailed during the trade does not go here;
+    # a trade not yet opened and a closed one have neither the button nor the
+    # update to point at
+    moved = ('<p class="caption">Moved the stop? Press Breakeven or write an '
+             'Update.</p>'
+             if "stop_price" in names and t is not None and t.is_open else "")
     return (f'<details class="fold prices"{" open" if has else ""}><summary>Prices '
             f'<span class="caption">{what}, optional</span></summary>'
             f'<div class="fields">{shown}<div class="field"><label>in R</label>'
             f'<div class="rr-hint caption">-</div></div></div>'
             f'<p class="caption">The stop sets 1 R by price, so the target reads as the '
             f'RR planned, the best price as how far the trade went for you and the '
-            f'worst as how far against it, whatever the pair.</p></details>')
+            f'worst as how far against it, whatever the pair.</p>{moved}</details>')
 
 
 def read_prices(t, data, names):
@@ -3660,6 +3852,14 @@ function show_prices(){
 document.addEventListener('input', e => { if (e.target.name && /_price$|^direction$/.test(e.target.name)) show_prices(); });
 document.addEventListener('change', e => { if (e.target.name === 'direction' || e.target.name === 'playbook') show_prices(); });
 show_prices();
+// Back after a refused save fills the fields after the page is drawn folded,
+// and a wrong price must not sit out of sight
+window.addEventListener('pageshow', () => {
+  document.querySelectorAll('details.prices').forEach(d => {
+    if ([...d.querySelectorAll('input')].some(i => i.value.trim())) d.open = true;
+  });
+  show_prices();
+});
 """
 
 
@@ -3737,17 +3937,12 @@ def save_draft(token, zone, data):
     zone = re.sub(r"[^a-z0-9-]", "", zone)
     folder = draft_dir(token)
     os.makedirs(folder, exist_ok=True)
-    n = len([i for i in os.listdir(folder) if i.startswith(zone + "-")]) + 1
-    # two pictures pasted at once count the same folder; "x" takes a name
-    # only if nobody has it, so the second moves on to the next number
-    while True:
-        name = f"{zone}-{n:02d}{ext}"
-        try:
-            with open(os.path.join(folder, name), "xb") as f:
-                f.write(data)
-            return name
-        except FileExistsError:
-            n += 1
+    # a name is never used twice: a thumbnail Back left in a form that was
+    # saved must not come to mean the next picture pasted there
+    name = f"{zone}-{os.urandom(6).hex()}{ext}"
+    with open(os.path.join(folder, name), "xb") as f:
+        f.write(data)
+    return name
 
 
 def zone_sources(data, zone, folder, token):
@@ -3759,6 +3954,7 @@ def zone_sources(data, zone, folder, token):
     `have:<path>` or `file:<name>` in the order the owner left them. It only
     puts the pictures the lists already name in order, and one it does not
     name stays after the others; a form without it keeps the old order."""
+    settle_shots(os.path.join(folder, store.SHOTS))
     removed = set(data.get("remove", []))
     paths = []
     inside = os.path.normpath(folder) + os.sep
@@ -3809,8 +4005,42 @@ def apply_shots(record, zones, moved=None):
             if moved is not None:
                 moved[os.path.normpath(src)] = names[-1]
         result[zone] = names
+    keep_removed(record, folder, fresh)
     swap_folder(fresh, folder)
     return result
+
+
+def settle_shots(folder):
+    """Puts back the shots folder a crash left aside, before anything reads
+    it: a save that found no folder took every picture for gone, and the swap
+    then removed the only copy."""
+    if os.path.isdir(folder + ".old") and not os.path.isdir(folder):
+        os.replace(folder + ".old", folder)
+
+
+# what the system itself drops into a folder of pictures
+_SYSTEM_FILES = {"thumbs.db", "desktop.ini"}
+
+
+def keep_removed(record, folder, fresh):
+    """A copy in the trash of every picture the save is about to drop: one
+    taken off the form, or one whose link the form did not know. Compared by
+    what is in them, since the pictures that stay are given new numbers."""
+    def digest(path):
+        try:
+            with open(path, "rb") as f:
+                return hashlib.sha256(f.read()).digest()
+        except OSError:
+            return None         # it cannot be read, so it was not copied either
+    if not os.path.isdir(folder):
+        return
+    kept = {digest(os.path.join(fresh, name)) for name in os.listdir(fresh)}
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if name.startswith(".") or name.lower() in _SYSTEM_FILES:
+            continue
+        if os.path.isfile(path) and digest(path) not in kept:
+            store.trash_shot(ROOT, os.path.basename(record), path)
 
 
 def swap_folder(fresh, folder):
@@ -3819,8 +4049,7 @@ def swap_folder(fresh, folder):
     open by a viewer on Windows leaves the pictures in one of the two names
     and never in neither; a folder left aside by such a crash is put back."""
     old = folder + ".old"
-    if os.path.isdir(old) and not os.path.isdir(folder):
-        os.replace(old, folder)
+    settle_shots(folder)
     shutil.rmtree(old, ignore_errors=True)
     if os.path.isdir(folder):
         os.replace(folder, old)
@@ -3870,6 +4099,64 @@ def place_shots(text, images, folder, moved):
     kept = _IMAGE_IN_TEXT.sub(swap, text or "").strip()
     rest = [s for s in images if s not in used]
     return "\n\n".join([kept] + [f"![]({s})" for s in rest]).strip()
+
+
+def pictures_folder(parts):
+    """The folder of the record whose edit form posts to these address parts,
+    or None for any other form."""
+    if len(parts) == 2 and parts[0] == "edit":
+        where = store.trade_dir
+    elif len(parts) == 3 and parts[2] == "edit":
+        where = {"note": store.note_dir, "plan": store.plan_dir,
+                 "playbook": store.playbook_dir}.get(parts[0])
+    else:
+        where = None
+    return where(ROOT, parts[1]) if where and store.safe_dir_name(parts[1]) else None
+
+
+def pictures_mark(folder):
+    """What tells the pictures of a record from the ones it had before: their
+    names and what is in them, since a save numbers them afresh and one name
+    can come to stand for another picture."""
+    shots = os.path.join(folder, store.SHOTS)
+    if not os.path.isdir(shots):
+        shots += ".old"             # see `settle_shots`
+    seen = hashlib.sha256()
+    for name in sorted(os.listdir(shots)) if os.path.isdir(shots) else []:
+        try:
+            with open(os.path.join(shots, name), "rb") as f:
+                seen.update(name.encode("utf-8", "surrogateescape") + b"\0"
+                            + hashlib.sha256(f.read()).digest())
+        except OSError:
+            continue                # a folder in there, or gone since the listing
+    return seen.hexdigest()[:16]
+
+
+def held_field(folder):
+    """The mark an edit form is drawn with and sends back."""
+    return f'<input type="hidden" name="held" value="{pictures_mark(folder)}">'
+
+
+def check_pictures(data, parts):
+    """Refuses a form that names pictures it can no longer mean. An edit form
+    rewrites the shots folder from what it shows, so one drawn before another
+    save, reached with Back or left in a second tab, took away without a word
+    the picture that save had added."""
+    folder, held = pictures_folder(parts), one(data, "held")
+    if held and os.path.isdir(folder or "") and held != pictures_mark(folder):
+        raise PicturesGone("the screenshots of this record have changed since this "
+                           "form was opened. Copy what you typed here, open the "
+                           "record again and press Edit")
+    token, taken_off = one(data, "token"), data.get("remove", [])
+    if _TOKEN.match(token) and any(
+            v not in taken_off and _FILE_NAME.match(v)
+            and not os.path.isfile(os.path.join(draft_dir(token), v))
+            for k, vs in data.items() if k.startswith("file_") for v in vs):
+        raise PicturesGone("a screenshot in this form is no longer kept by it: it "
+                           "went into the record when the form was saved before, or "
+                           "it waited for more than a day. To change that record, "
+                           "open it and press Edit. To save this form, take the "
+                           "screenshot out of it and paste it again")
 
 
 def drop_draft(token):
@@ -3947,11 +4234,18 @@ def apply_playbook(t, data, editing):
         t.exit_deviations = None
         t.reasons = {}
     t.playbook = pid
-    t.setup = one(data, f"setup_{pid}")
+    picked = one(data, f"setup_{pid}")
     names = [x.name for x in p.setups if x.name]
+    # Back after a refused save brings the boxes back and not the hidden mark;
+    # the form drew every box of such a trade empty, so a ticked one is a touch
+    untouched = (same and t.deviations is None and one(data, "ticked") != "1"
+                 and not data.get(f"met_{pid}"))
+    if untouched and not picked:
+        return                      # no setup and no ticks: left as it was
+    t.setup = picked
     if names and t.setup not in names:
         raise RecordError("pick the setup the trade is taken under: " + ", ".join(names))
-    if same and t.deviations is None and one(data, "ticked") != "1":
+    if untouched:
         return
     # the ticks are read against the rules the form drew, so the trade names
     # that version from now on: an attached trade ticked after a revision
@@ -3998,7 +4292,10 @@ def apply_management(t, data, editing):
     if not p.management:
         t.exit_deviations = None
         return
-    if editing and t.exit_deviations is None and one(data, "ticked_exit") != "1":
+    # a ticked box is a touch too: Back after a refused save brings it back
+    # without the hidden mark
+    if (editing and t.exit_deviations is None and one(data, "ticked_exit") != "1"
+            and not data.get(f"held_{p.id}")):
         return
     held = set()
     for x in data.get(f"held_{p.id}", []):
@@ -4014,13 +4311,25 @@ def apply_management(t, data, editing):
                  {r.number for r in p.checklist(t.setup)})
 
 
+def sane_year(day, what):
+    """A date typed into a form, or RecordError naming the field. A year typed
+    short is taken by the browser as 0026, and one such date took Statistics
+    and Reports down; the window is the one of the Cards calendar. Only a form
+    asks this: a file that holds such a date still loads and counts."""
+    if not 1900 <= day.year <= 8999:
+        raise RecordError(f"{what}: the year {day.year:04d} is outside "
+                          f"1900 to 8999, check how it was typed")
+    return day
+
+
 def apply_fields(t, data, editing=False, j=None):
     """Reads the fields of the form into `t`. `j` is the journal the caller
     has just loaded: the account check and the risk base read it, so one save
     is one load and not two."""
     if j is None:
         j = journal(True)
-    entry = datetime.strptime(one(data, "entry"), "%Y-%m-%dT%H:%M")
+    entry = sane_year(datetime.strptime(one(data, "entry"), "%Y-%m-%dT%H:%M"),
+                      "entry date")
     was, t.account = t.account, one(data, "account")
     # EURUSD and eurusd are one pair, so the filters and the tables see one
     t.pair = one(data, "pair").upper() or PAIR_NOT_SET
@@ -4039,6 +4348,8 @@ def apply_fields(t, data, editing=False, j=None):
     if "note" in data:
         t.note = " ".join(one(data, "note").split())
     apply_playbook(t, data, editing)
+    if not t.account:
+        raise RecordError("pick an account")
     if t.account not in j.accounts:
         raise RecordError(f"no account {t.account!r}")
     t.opened_time = hour_known(data, "entry", entry, t.opened_time)
@@ -4095,6 +4406,23 @@ def figure(text, what="the number"):
     return x
 
 
+# 10,000 and 1,250 but not 0,125 or 12,5: a comma before exactly three digits
+_THOUSANDS = re.compile(r"^\D*[1-9]\d{0,2},\d{3}\D*$")
+
+
+def money_typed(text, what="the amount"):
+    """A sum of money typed into a form. `10,000` is ten thousand to half of
+    the world and ten to the other half, and no sum has three decimals, so it
+    is refused by name instead of saved as 10. A price is read by `figure`:
+    151,234 is an ordinary quote of a yen pair."""
+    raw = str(text).strip().translate(_GROUPING)
+    if _THOUSANDS.match(raw):
+        raise RecordError(f"{what}: {text!r} can be read as {raw.replace(',', '')} "
+                          f"or as {raw.replace(',', '.')}; type the digits with no "
+                          f"separator of thousands")
+    return figure(text, what)
+
+
 def as_stored(x):
     """A stored number put back into an input or the CSV, as the file holds
     it. `:g` keeps six digits, and a form saved back untouched would write
@@ -4106,6 +4434,12 @@ def risk_text(x):
     """A risk percent as the trade holds it, to its last decimal: rounded for
     the page, 0.02537 % of 100 000 would print beside a sum it is not."""
     return f"{as_stored(x)}%"
+
+
+def risk_input(x):
+    """A stored risk as the form offers it: past 100 with its %, since the
+    bare number is refused there as money without a sign."""
+    return as_stored(x) + ("%" if x is not None and x > 100 else "")
 
 
 _RISK = re.compile(r"^([^\d.]*)(\d+(?:\.\d+)?|\.\d+)([^\d.]*)$")
@@ -4121,6 +4455,7 @@ def parse_risk(text, balance):
     if "," in raw and "." in raw:
         raise RecordError(f"the risk {text!r} has a comma and a point; type the "
                           f"digits without separators of thousands, as 1234.56")
+    thousands = _THOUSANDS.match(raw)
     raw = raw.replace(',', '.')
     m = _RISK.match(raw)
     if not m:
@@ -4130,7 +4465,21 @@ def parse_risk(text, balance):
     # saved as a tiny percent, and R came out a hundred times too large
     if "-" in unit or "\u2212" in unit:
         raise RecordError(f"the risk {text!r} is not a number above zero")
-    if unit in ("", "%"):
+    # past this a percent is written as Infinity, a trade that never reads
+    # again, and a sum has more digits than the percent is worked out in
+    money = unit not in ("", "%")
+    if thousands and (money or raw.rstrip("%").endswith(".000")):
+        raise RecordError(f"the risk {text!r} can be read two ways; type the "
+                          f"digits with no separator of thousands")
+    if number > FIGURE_LIMIT or (money and 0 < balance
+                                 and number / balance * 100 > FIGURE_LIMIT):
+        raise RecordError("the risk is too large a number")
+    # 150 meant as money and typed without its sign was a risk of 150 %
+    if not unit and number > 100:
+        raise RecordError(f"the risk {text!r} is above 100 percent; for money "
+                          f"add the sign, as {text.strip()}$, and for a percent "
+                          f"add %")
+    if not money:
         return number
     if balance <= 0:
         raise RecordError("a risk in money needs a balance to be measured "
@@ -4370,7 +4719,10 @@ def edit_trade(t, data, j=None):
     return copies
 
 
-_IMAGE_IN_TEXT = re.compile(r"!\[\]\(([^)]+)\)")
+# only a picture of the record: a line `![](http://...)` typed by the owner is
+# text, and taken for a picture it left the file on the next save. Windows
+# wrote the backslash before 1.7
+_IMAGE_IN_TEXT = re.compile(r"!\[\]\((shots[/\\][^)]+)\)")
 
 
 def conclusion_images(text):
@@ -4394,10 +4746,11 @@ def apply_outcome(t, data):
     if result not in RESULTS:
         raise RecordError("pick how the trade ended: " + ", ".join(RESULTS))
     t.result = result
-    t.pnl = figure(one(data, "pnl", "0"), "PnL")
+    t.pnl = money_typed(one(data, "pnl", "0"), "PnL")
     closed, _ = store._date(one(data, "exit"))
     if closed is None:
         raise RecordError("the exit date is missing")
+    sane_year(closed, "exit date")
     t.closed_time = hour_known(data, "exit", closed, t.closed_time)
     t.closed = closed
     read_prices(t, data, ("exit_price", "best_price", "worst_price"))
@@ -4444,6 +4797,10 @@ def reopen_trade(t):
     store.save_trade(ROOT, t)
     drop_cache()
     return t
+
+
+def trade_file(t):
+    return os.path.join(store.trade_dir(ROOT, t.id), store.TRADE_FILE)
 
 
 def close_trade(t, data):
@@ -4849,6 +5206,7 @@ under.</p></div>
            for src in conclusion_images(k.review)])}</div>"""
     return f"""<form method="post" action="{action}">
 <input type="hidden" name="token" value="{esc(token)}">
+{held_field(store.plan_dir(ROOT, k.id)) if editing else ""}
 <input type="hidden" name="blocks" value="{count}">
 <div class="card"><h2>{"Edit plan" if editing else "New plan"}</h2>
 <div class="fields">
@@ -4858,7 +5216,8 @@ under.</p></div>
 <div class="field"><label>pair</label>
 <div class="picker">
 <input type="text" name="pair" value="{esc(k.pair) if editing and k.pair != PAIR_NOT_SET else ""}"
- placeholder="EURUSD" autocomplete="off">
+ placeholder="EURUSD"
+ onfocus="this.autocomplete='off'" onblur="this.autocomplete='on'">
 <div class="options" hidden>{pair_options}</div></div></div>
 <div class="field"><label>narrative</label>
 {select("narrative", NARRATIVES, k.narrative if editing else "", empty="-")}</div>
@@ -4895,9 +5254,10 @@ def plan_fields(k, data):
     k.title = one(data, "title")
     k.pair = one(data, "pair").upper() or PAIR_NOT_SET
     k.narrative = one(data, "narrative")
-    k.day = datetime.strptime(one(data, "from"), "%Y-%m-%d")
+    k.day = sane_year(datetime.strptime(one(data, "from"), "%Y-%m-%d"), "from")
     until = one(data, "until")
-    k.until = datetime.strptime(until, "%Y-%m-%d") if until else None
+    k.until = (sane_year(datetime.strptime(until, "%Y-%m-%d"), "until")
+               if until else None)
     k.plan = one(data, "plan_text")
     return k
 
@@ -4929,6 +5289,11 @@ def create_plan(data):
     folder = store.plan_dir(ROOT, k.id)
     zones, k.analysis = plan_blocks(data, folder, token)
     zones["plan"] = zone_sources(data, "plan", folder, token)
+    # a press of the button on an untouched form wrote a plan of nothing
+    if (k.pair == PAIR_NOT_SET and not k.analysis and not zones["plan"]
+            and not k.title.strip() and not k.plan.strip()):
+        raise RecordError("the plan is empty: a pair, a title, a line of text "
+                          "or a screenshot is enough")
     k.check()
     names = apply_shots(folder, zones)
     for i, block in enumerate(k.analysis, 1):
@@ -5298,6 +5663,7 @@ def note_form(n=None, token=""):
         count = 1
     return f"""<form method="post" action="{action}">
 <input type="hidden" name="token" value="{esc(token)}">
+{held_field(store.note_dir(ROOT, n.id)) if editing else ""}
 <input type="hidden" name="blocks" value="{count}">
 <div class="card"><h2>{"Edit note" if editing else "New note"}</h2>
 <div class="fields">
@@ -5342,7 +5708,7 @@ def examples_from_form(data, held=()):
 
 def note_fields(n, data):
     n.title = one(data, "title")
-    n.day = datetime.strptime(one(data, "date"), "%Y-%m-%d")
+    n.day = sane_year(datetime.strptime(one(data, "date"), "%Y-%m-%d"), "date")
     # a header holds one line; pinned and outdated are not in the form, so a
     # save leaves them as they stand (invariant 14)
     if "takeaway" in data:
@@ -5802,16 +6168,20 @@ def rule_pairs(data, name):
     shorts = data.get(name, [])
     details = data.get(name + "_detail", [])
     details += [""] * (len(shorts) - len(details))
+
+    def few_words(text):
+        text = text.replace("**", "")       # the file marks the few words in bold
+        return " ".join(re.sub(r"^\s*[-*]?\s*(\[[ xX]?\])?\s*", "", text).split())
     out = []
     for short, detail in zip(shorts, details):
-        short = short.replace("**", "")     # the file marks the few words in bold
-        short = " ".join(re.sub(r"^\s*[-*]?\s*(\[[ xX]?\])?\s*", "", short).split())
-        # the file wraps the words in ** and a star left at an end of them
-        # would join the pair and be read as part of the markup on the next load
-        short = short.strip("*").strip()
-        detail = " ".join(detail.split())
-        if not short and detail:
-            short, detail = detail, ""
+        short, detail = few_words(short), " ".join(detail.split())
+        if not short.strip("* ") and detail:
+            short, detail = few_words(detail), ""
+        # beside a detail the file wraps the words in ** and a star left at an
+        # end of them would join the pair and be read as part of the markup on
+        # the next load; words alone are written bare and keep their star
+        if detail:
+            short = short.strip("*").strip()
         if short:
             out.append((short, detail))
     return out
@@ -5882,7 +6252,8 @@ def limit_lines(p):
     for what, value in p.limits:
         if what in names:
             label, unit = names[what]
-            out.append((label, f"{value} {unit}".strip()))
+            typed = value.lower().endswith(unit.lower())     # "3R", not "3R R"
+            out.append((label, value if typed else f"{value} {unit}".strip()))
         else:
             out.append((what, value))
     return out
@@ -5926,6 +6297,7 @@ a new entry is added on the playbook page.</p>
 """
     return f"""{warn}<form method="post" action="{action}">
 <input type="hidden" name="token" value="{esc(token)}">
+{held_field(store.playbook_dir(ROOT, p.id)) if editing else ""}
 <input type="hidden" name="setups" value="{max(1, len(p.setups))}" id="setups-count">
 <div class="card"><h2>{"Edit playbook" if editing else "New playbook"}</h2>
 <div class="fields">
@@ -6057,6 +6429,11 @@ document.querySelectorAll('.rule-row textarea').forEach(grow);
 """
 
 
+class PicturesGone(RecordError):
+    """The form names pictures that are not where it left them; the reason
+    says what to do, so the page adds nothing about pasting them again."""
+
+
 class RulesChanged(ValueError):
     """The rules were rewritten under the same version number."""
 
@@ -6094,7 +6471,7 @@ def playbook_from_form(data, p):
     number += len(p.filters)
     p.management = [Rule(number + i, text, detail)
                     for i, (text, detail) in enumerate(rule_pairs(data, "management"))]
-    p.limits = []
+    held, p.limits = p.limits, []       # what the file already says is no news
     kinds, names, values = (data.get("limit_kind", []), data.get("limit_name", []),
                             data.get("limit_value", []))
     for i, kind in enumerate(kinds):
@@ -6106,6 +6483,10 @@ def playbook_from_form(data, p):
             if ":" in what:
                 raise RecordError(f"limit {what!r}: a name takes no colon, "
                                   f"the colon stands between the name and the value")
+            # a fuse the frame cannot read would stay dark without a word
+            if ((what, value) not in held and what in stats.FUSES
+                    and stats._figure({what: value}, what) is None):
+                raise RecordError(f"limit {what!r}: {value!r} is not a number")
             p.limits.append((what, value))
     p.sections = []
     notes = one(data, "notes").replace("\r", "").strip()
@@ -6165,11 +6546,15 @@ def edit_review(p, data):
         for name in os.listdir(on_disk):
             full = os.path.normpath(os.path.join(on_disk, name))
             if name.startswith("review-") and full not in moved:
+                store.trash_shot(ROOT, p.id, full)
                 os.remove(full)
     names = add_shots(folder, "review", fresh)
     if one(data, "token"):
         drop_draft(one(data, "token"))
-    return place_shots(review_text(data), names, folder, moved)
+    # a picture whose line was deleted from the text while its thumbnail stays
+    # goes to the end, as on a plan: with no link the next form would not draw
+    # it, and the save after that would take it away
+    return place_shots(review_text(data), list(moved.values()) + names, folder, moved)
 
 
 RESERVED = ("Setups", "Conditions", "Filters", "Management", "Limits", "Review")
@@ -6219,6 +6604,7 @@ def edit_playbook(before, data):
     p = playbook_from_form(data, Playbook(id=before.id, extra=dict(before.extra),
                                           review=before.review,
                                           filters_text=before.filters_text,
+                                          limits=list(before.limits),
                                           management_text=before.management_text,
                                           limits_text=before.limits_text))
     # the review is rewritten only when the form draws it (invariant 14)
@@ -6282,7 +6668,8 @@ def day_trades(j, day):
 
 def day_pnl(j, day):
     """What the day gave by closed trades, offered in a new card."""
-    return sum(t.pnl or 0.0 for t in day_trades(j, day))
+    # to the cent: the card saves what is offered, float tail and all
+    return round(sum(t.pnl or 0.0 for t in day_trades(j, day)), 2)
 
 
 def running_trades(j, until):
@@ -6857,7 +7244,7 @@ def assessment_read(j, k, closed, running, period):
             f'</tr></thead><tbody>{body}</tbody></table>')
 
 
-def card_read(j, k, report=""):
+def card_read(j, k, report="", problems=()):
     closed = day_trades(j, k.day)
     period = day_period(k.day)
     running = running_trades(j, period[1])
@@ -6885,17 +7272,18 @@ def card_read(j, k, report=""):
     overview = read_text(labels["overview"], k.overview)
     if overview:
         body += f'<div class="card">{overview}</div>'
-    return page(f"Card {k.day:%d.%m.%Y}", body, "cards", read_edit("card", k, report))
+    return page(f"Card {k.day:%d.%m.%Y}", body, "cards", read_edit("card", k, report),
+                problems)
 
 
 def card_page(day, report="", edit=False):
     j = journal()
     problems = []
     k = store.load_card(ROOT, day, problems)
-    if problems:
+    if k is None and problems:
         return broken_record(problems, "cards", "/cards")
     if k is not None and not edit:
-        return card_read(j, k, report)
+        return card_read(j, k, report, problems)
     closed = day_trades(j, day)
     period = day_period(day)
     running = running_trades(j, period[1])
@@ -6951,7 +7339,7 @@ def card_page(day, report="", edit=False):
 <div class="actions"><button class="btn primary">Save card</button>
 <a class="btn" href="{cancel}">Cancel</a>{delete}</div>
 </form>"""
-    return page(f"Card {day:%d.%m.%Y}", body, "cards", back)
+    return page(f"Card {day:%d.%m.%Y}", body, "cards", back, problems)
 
 
 def day_period(day):
@@ -6961,11 +7349,11 @@ def day_period(day):
 
 
 def save_card(data):
-    day = day_from_url(one(data, "date"))
+    day = sane_year(day_from_url(one(data, "date")), "date")
     previous = one(data, "previous")
     k = Card(day=day, grade=one(data, "grade"), quality=one(data, "quality"))
     pnl = one(data, "pnl")
-    k.pnl = figure(pnl, "PnL") if pnl else None
+    k.pnl = money_typed(pnl, "PnL") if pnl else None
     for name, _, _ in CARD_SECTIONS:
         setattr(k, name, one(data, name))
     k.assessment = read_assessment(data)
@@ -7074,7 +7462,7 @@ def figure_sent(data, name):
         return None
 
 
-def week_read(j, k, report=""):
+def week_read(j, k, report="", problems=()):
     closed = week_trades(j, k.week)
     period = week_period(k.week)
     running = running_trades(j, period[1])
@@ -7107,17 +7495,18 @@ def week_read(j, k, report=""):
     graded = assessment_read(j, k, closed, running, period)
     if graded:
         body += f'<div class="card">{graded}</div>'
-    return page(f"Week {k.number}", body, "cards", read_edit("week", k, report))
+    return page(f"Week {k.number}", body, "cards", read_edit("week", k, report),
+                problems)
 
 
 def week_page(key, report="", edit=False):
     j = journal()
     problems = []
     k = store.load_week(ROOT, key, problems)
-    if problems:
+    if k is None and problems:
         return broken_record(problems, "cards", "/cards")
     if k is not None and not edit:
-        return week_read(j, k, report)
+        return week_read(j, k, report, problems)
     closed = week_trades(j, key)
     period = week_period(key)
     running = running_trades(j, period[1])
@@ -7192,15 +7581,16 @@ type in their place is kept and shown beside them.</p>
 <div class="actions"><button class="btn primary">Save card</button>
 <a class="btn" href="{cancel}">Cancel</a>{delete}</div>
 </form>"""
-    return page(f"Week {k.number}", body, "cards", back)
+    return page(f"Week {k.number}", body, "cards", back, problems)
 
 
 def save_week(data):
     key = week_from_url(one(data, "week"))
+    sane_year(Week(week=key).monday, "week")
     previous = one(data, "previous")
     k = Week(week=key, grade=one(data, "grade"), quality=one(data, "quality"))
     pnl = one(data, "pnl")
-    k.pnl = figure(pnl, "PnL") if pnl else None
+    k.pnl = money_typed(pnl, "PnL") if pnl else None
     trades = one(data, "trades")
     k.trades = int(figure(trades, "trades")) if trades else None
     # a figure the form offered from the journal and left alone is not kept,
@@ -7474,7 +7864,7 @@ def trade_tape(j, order, kind, way, width=980, height=270):
         return NOTHING_TO_PLOT
     bars, marks, last = [], [], None
     for i, t in enumerate(order):
-        key = stats.week(t.closed) if kind == "month" else f"{t.closed:%Y-%m}"
+        key = stats.week(t.closed) if kind == "month" else stats.month(t.closed)
         if key != last:
             label = (f"W{int(key[6:])}" if kind == "month"
                      else reports.MONTH_NAMES[int(key[5:]) - 1][:3])
@@ -7765,7 +8155,7 @@ def months_card(j, r, ready):
     """A quarter by its months, in order, each the way to its own report."""
     if r.kind != "quarter" or not r.trades:
         return ""
-    rows = stats.by_values(j, r.trades, lambda t: [f"{t.closed:%Y-%m}"])
+    rows = stats.by_values(j, r.trades, lambda t: [stats.month(t.closed)])
     rows.sort(key=lambda x: x[0])
 
     def link(_, key):
@@ -7895,7 +8285,9 @@ def reports_page():
                 'yet, nothing to report.</p></div>')
         return page("Reports", body, "reports")
     quarters = set(reports.periods(j, "quarter", now)) | {p for p in ready if reports.kind_of(p) == "quarter"}
-    quarters |= {stats.quarter(reports.parse_period(m)[0]) for m in months}
+    # February of year 1 is a period and its quarter is not: nothing stands before it
+    quarters |= {q for q in (stats.quarter(reports.parse_period(m)[0]) for m in months)
+                 if reports.is_period(q)}
     # every period reads the same cards folder: a card that does not read is
     # named once, not once per period
     problems = []
@@ -8077,7 +8469,7 @@ def accounts_page(message="", bad=False, at=""):
 
         A word only the trades have is the way back for a style you retired:
         it says how many trades hold it, and Add puts it in the form again."""
-        words = store.all_words(ROOT, kind)
+        words = list_words(kind)
         # the boxes belong to the form under the table (the form attribute),
         # since a form cannot hold the forms of the buttons in each row
         rows = [(f'<tr><td class="pick"><input type="checkbox" name="word" '
@@ -8104,13 +8496,11 @@ def accounts_page(message="", bad=False, at=""):
 
     lists = ""
     for kind, label, hint in (
-            ("styles", "Trading styles", "scalp"),
+            ("styles", "Trading styles", "news"),
             ("timeframes", "Timeframes", "M5"),
             ("execution", "Execution formats", "OB retest")):
-        used = counted({"styles": lambda t: [t.style],
-                        "timeframes": lambda t: [t.entry_tf],
-                        "execution": lambda t: t.execution}[kind])
-        n = len(store.all_words(ROOT, kind))
+        used = counted(WORDS_OF[kind])
+        n = len(list_words(kind))
         drop = (f'<form method="post" action="/list/delete" id="drop-{kind}" class="drop">'
                 f'<input type="hidden" name="kind" value="{kind}">{back_to("list-" + kind)}'
                 f'<button class="btn">Remove selected</button></form>' if n > 1 else "")
@@ -8160,6 +8550,7 @@ def accounts_page(message="", bad=False, at=""):
 <details class="fold" id="money"{opened("money")}><summary>Money in and out
 <span class="caption">{count(MONEY_KINDS)}</span></summary>
 <form method="post" action="/money/new" class="filters">{back_to("money")}
+<input type="hidden" name="token" value="{new_token()}">
 <div><label>account</label>{select("account", live)}</div>
 <div><label>what</label>{select("kind", MONEY_KINDS)}</div>
 <div><label>amount</label><input type="text" name="amount" inputmode="decimal"
@@ -8195,7 +8586,8 @@ recomputed from what is left, nothing is stored as a number.</p>
 </form>
 <p class="caption">Type what the broker shows. The journal writes down the
 difference as a correction and never touches the start balance or the trades:
-that is what keeps the history honest.</p>
+that is what keeps the history honest. Today's correction counts from now, so
+the trades you entered earlier today, with their hour, keep their R.</p>
 {move_table(("reconciliation",), "Nothing has been corrected yet.", "corrections")}
 </details>
 <p class="caption">Both are kept in <code>journal/adjustments/</code>, and both
@@ -8308,6 +8700,7 @@ this is switched off.</p></div>
 
 <div class="card" id="new-account"><h2>New account</h2>
 <form method="post" action="/account/new" class="filters">{back_to("account-list")}
+<input type="hidden" name="token" value="{new_token()}">
 <div><label>id</label><input type="text" name="id" placeholder="broker-2"
  pattern="[a-z0-9][a-z0-9\\-]*" required style="width:130px"></div>
 <div><label>name</label><input type="text" name="name" placeholder="Broker 2"
@@ -8380,8 +8773,10 @@ def create_account(data):
         raise RecordError("account id: latin letters, digits and dashes only")
     if not store.safe_dir_name(account_id):
         raise RecordError("account id: that name is reserved on Windows")
-    if account_id in journal(True).accounts:
-        raise RecordError(f"account {account_id} already exists")
+    # a file made by hand may be FTMO.md, and it is the file of ftmo as well
+    same = [a for a in journal(True).accounts if a.casefold() == account_id]
+    if same:
+        raise RecordError(f"account {same[0]} already exists")
     # a file that does not read is not among the accounts, and a save would
     # write over it
     if store.account_taken(ROOT, account_id):
@@ -8392,10 +8787,11 @@ def create_account(data):
     store.save_account(ROOT, Account(
         id=account_id, name=one(data, "name") or account_id,
         kind=kind if kind in ACCOUNT_KINDS else "broker", firm=one(data, "firm"),
-        start_balance=figure(one(data, "start", "0"), "start balance"),
+        start_balance=money_typed(one(data, "start", "0"), "start balance"),
         currency=currency).check())
     drop_cache()
-    return f"Account {account_id} created."
+    return (f"Account {account_id} created.",
+            os.path.join(ROOT, store.JOURNAL, store.ACCOUNTS, account_id + ".md"))
 
 
 # the clocks a trader is most likely to be asked for: the firms of Europe
@@ -8416,7 +8812,7 @@ def rule_money(text, base, what):
             raise RecordError(f"{what}: a percent needs a balance to be taken "
                               f"of; add the deposit first, or type the sum")
         return round(figure(text[:-1], what) * base / 100.0, 2)
-    return figure(text, what)
+    return money_typed(text, what)
 
 
 def daily_rule(text):
@@ -8428,7 +8824,7 @@ def daily_rule(text):
         return None, None
     if text.endswith("%"):
         return None, figure(text[:-1], "daily loss limit")
-    return figure(text, "daily loss limit"), None
+    return money_typed(text, "daily loss limit"), None
 
 
 # what the daily loss limit leaves out, said after it in the line of rules
@@ -8460,8 +8856,8 @@ def rules_summary(j, account):
 
 def rules_state(j, account):
     """Where a prop account stands against its rules now, under its rules in
-    the table of accounts: the lines of `daily_limit_state`, in amber or red
-    when a limit comes near or is reached."""
+    the table of accounts: the lines of `daily_limit_state`, the line of a
+    limit in amber or red when it comes near or is reached."""
     cls, lines = daily_limit_state(j, account)
     if not lines:
         return ""
@@ -8670,6 +9066,7 @@ def money_day(text, hour=""):
             journal().now().replace(hour=0, minute=0, second=0, microsecond=0)
     except ValueError:
         raise RecordError(f"bad date {text!r}: expected YYYY-MM-DD")
+    sane_year(day, "date")
     if not hour:
         return day, False
     try:
@@ -8691,7 +9088,7 @@ def record_money(data):
     kind = one(data, "kind")
     if kind not in MONEY_KINDS:
         raise RecordError(f"bad kind {kind!r}")
-    money = abs(figure(one(data, "amount", "0"), "amount"))
+    money = abs(money_typed(one(data, "amount", "0"), "amount"))
     if not money:
         raise RecordError("amount is zero")
     day, timed = money_day(one(data, "day"), one(data, "time"))
@@ -8703,7 +9100,8 @@ def record_money(data):
     drop_cache()
     word = {"deposit": "added to", "withdrawal": "taken off",
             "fee": "charged to"}[kind]
-    return f"{amount(j, money, account)} {word} {account}."
+    return (f"{amount(j, money, account)} {word} {account}.",
+            os.path.join(ROOT, store.JOURNAL, store.ADJUSTMENTS, c.id + ".md"))
 
 
 def correct_balance(data):
@@ -8715,8 +9113,17 @@ def correct_balance(data):
     account = one(data, "account")
     if account not in j.accounts:
         raise RecordError("no such account")
-    real = figure(one(data, "balance", "0"), "balance")
+    real = money_typed(one(data, "balance", "0"), "balance")
     day, timed = money_day(one(data, "day"), one(data, "time"))
+    # a date alone counts from the start of its day, before the trades already
+    # entered today, and a correction made after them moved their R. With no
+    # trade today it stays a date: a trade of this morning written in later
+    # finds the balance the correction gave
+    now = j.now()
+    if not timed and day.date() == now.date() and any(
+            t.account == account and t.opened and t.opened.date() == day.date()
+            for t in j.trades):
+        day, timed = now.replace(second=0, microsecond=0), True
     gap = round(real - j.balance(account), 2)
     if not gap:
         return f"{account} already stands at {amount(j, real, account)}, nothing to correct."
@@ -8882,14 +9289,33 @@ def put_back_journal(data):
     return "Journal put back. The one it replaced is in the trash, and can be put back too."
 
 
+def is_plainbook(port):
+    """Whether what listens on the port answers as a Plainbook, by its Server
+    header. HEAD is answered at once, with the header, where GET / would draw
+    the front page, which a large journal may not finish in the time."""
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("HEAD", "/", headers={"Host": f"localhost:{port}"})
+        return (conn.getresponse().getheader("Server") or "").startswith("Plainbook")
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
 def hand_over(url, path):
     """Sends a backup file the journal was opened with (a double click on it)
     to the journal running at url, and opens the page that shows it."""
     import http.client
     where = "/accounts"
+    port = urllib.parse.urlsplit(url).port
+    # a backup is every record of the owner: another program gets none of it
+    if not is_plainbook(port):
+        print(f"The program at port {port} is not Plainbook: {path} was not handed to it.")
+        return
     try:
         with open(path, "rb") as f:
-            port = urllib.parse.urlsplit(url).port
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
             conn.request("POST", "/backup/upload", body=f, headers={
                 "Host": f"localhost:{port}",
@@ -8961,7 +9387,7 @@ def add_word(data):
     kind, word = _kind(data), one(data, "word")
     if not _WORD.match(word):
         raise RecordError(f"a {LIST_NOUNS[kind][0]} of up to 24 characters, without a colon")
-    words = store.all_words(ROOT, kind)
+    words = list_words(kind)
     if word.lower() in {w.lower() for w in words}:
         raise RecordError(f"{word} is already in the list")
     store.save_words(ROOT, kind, words + [word])
@@ -8974,7 +9400,7 @@ def remove_word(data):
     picked = list(dict.fromkeys(w.strip() for w in data.get("word", []) if w.strip()))
     if not picked:
         raise RecordError("nothing was selected")
-    words = store.all_words(ROOT, kind)
+    words = list_words(kind)
     missing = [w for w in picked if w not in words]
     if missing:
         raise RecordError(f"{missing[0]} is not in the list")
@@ -9738,7 +10164,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         folder = os.path.join(ROOT, backup.STAGE)
         os.makedirs(folder, exist_ok=True)
         with tempfile.TemporaryFile(dir=folder) as f:
-            backup.make(ROOT, f)
+            with _WRITES:           # not between the pictures and the record
+                backup.make(ROOT, f)
             size = f.tell()
             f.seek(0)
             self._started = True
@@ -10044,8 +10471,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             shown = report_page(parts[1])
             return self._send(shown) if shown else self._gone("no such report", "reports", "/reports")
         if path == "/new":
-            return self._send(page("New trade", trade_form(None, new_token()),
-                                     "journal"))
+            # with no account to put it on, the form could only be refused,
+            # after everything had been typed into it
+            usable = any(not a.archived for a in journal().accounts.values())
+            body = (trade_form(None, new_token()) if usable else
+                    '<div class="card"><h2>Create an account first</h2>'
+                    '<p>A trade is written on an account: add one on the '
+                    '<a href="/accounts">Accounts</a> tab.</p></div>')
+            return self._send(page("New trade", body, "journal"))
         if len(parts) == 2 and parts[0] in ("edit", "close"):
             t = next((x for x in journal().trades if x.id == parts[1]), None)
             if t is None:
@@ -10109,7 +10542,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b""
 
         if path == "/card-picture/add":
-            return self._add_card_picture(raw, self.headers.get("Content-Type") or "", q)
+            return self._one_at_a_time(self._add_card_picture, raw,
+                                       self.headers.get("Content-Type") or "", q)
 
         if path == "/draft/upload":
             token = (q.get("token") or [""])[0]
@@ -10129,9 +10563,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # a form reached from a filtered front page lands back with the
         # selection, see `selection`
         keep = way_keep(q)
+        self._one_at_a_time(self._save, path, parts, q, data, keep,
+                            _sent_key(self.path, raw, data))
+
+    def _one_at_a_time(self, save, *args):
+        """Every write of a record goes through here (`_WRITES`). The answer is
+        kept back until the lock is let go: written under it, a browser that
+        does not read would hold every other save."""
+        wire, self.wfile = self.wfile, io.BytesIO()
         try:
+            with _WRITES:
+                save(*args)
+            answer = self.wfile.getvalue()
+        except Exception:
+            self._started = False       # nothing of the answer has gone out
+            raise
+        finally:
+            self.wfile = wire
+        try:
+            self.wfile.write(answer)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _save(self, path, parts, q, data, keep, sent):
+        """The forms of the journal. `sent` is the key of this one among the
+        forms already sent."""
+        before = _sent_before(sent)
+        if before:
+            return self._go(before, "Already saved, not written twice")
+        try:
+            check_pictures(data, parts)
             if path == "/new":
                 t = create_trade(data)
+                _remember(sent, f"/trade/{U(t.id)}", store.trade_dir(ROOT, t.id))
                 return self._go(f"/trade/{U(t.id)}", "Trade opened")
             if path == "/card-picture/remove":
                 name = one(data, "name")
@@ -10146,12 +10610,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if t is None:
                     return self._gone("no such trade")
                 copies = edit_trade(t, data, j)
+                # the copies too: one deleted since is written again
+                _remember(sent, f"/trade/{U(t.id)}{keep}", trade_file(t),
+                          *(store.trade_dir(ROOT, c.id) for c in copies))
                 said = ("Trade saved" if not copies else
                         f"Trade saved, a copy on {copies[0].account}" if len(copies) == 1
                         else f"Trade saved, copies on {len(copies)} accounts")
                 return self._go(f"/trade/{U(t.id)}{keep}", said)
             if path == "/note/new":
                 n = create_note(data)
+                _remember(sent, f"/note/{U(n.id)}", store.note_dir(ROOT, n.id))
                 return self._go(f"/note/{U(n.id)}", "Note written")
             if len(parts) == 3 and parts[0] == "note":
                 if not store.safe_dir_name(parts[1]):
@@ -10167,6 +10635,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                       status=400)
                 if parts[2] == "edit":
                     edit_note(n, data)
+                    _remember(sent, f"/note/{U(n.id)}", os.path.join(
+                        store.note_dir(ROOT, n.id), store.NOTE_FILE))
                     said = "Note saved"
                 elif parts[2] == "attach":
                     said = attach_example(n, data)
@@ -10181,6 +10651,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._go(f"/note/{U(n.id)}", said)
             if path == "/playbook/new":
                 p = create_playbook(data)
+                _remember(sent, f"/playbook/{U(p.id)}", store.playbook_dir(ROOT, p.id))
                 return self._go(f"/playbook/{U(p.id)}", "Playbook written")
             if len(parts) == 3 and parts[0] == "playbook":
                 if not store.safe_dir_name(parts[1]):
@@ -10198,6 +10669,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                       status=400)
                 if parts[2] == "review":
                     add_review(before, data)
+                    _remember(sent, f"/playbook/{U(before.id)}", os.path.join(
+                        store.playbook_dir(ROOT, before.id), store.PLAYBOOK_FILE))
                     return self._go(f"/playbook/{U(before.id)}", "Review added")
                 try:
                     p = edit_playbook(before, data)
@@ -10209,11 +10682,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                       f"under version {esc(before.version) or 'this one'}. "
                                       "Give the new rules a new number: those "
                                       "trades keep the rules they were ticked "
-                                      "against."),
+                                      "against."
+                                      + (" A screenshot pasted into the review "
+                                         "is not kept: paste it again."
+                                         if any(data.get("file_review", [])) else "")),
                         "playbooks"), 400)
+                _remember(sent, f"/playbook/{U(p.id)}", os.path.join(
+                    store.playbook_dir(ROOT, p.id), store.PLAYBOOK_FILE))
                 return self._go(f"/playbook/{U(p.id)}", "Playbook saved")
             if path == "/plan/new":
                 k = create_plan(data)
+                _remember(sent, f"/plan/{U(k.id)}", store.plan_dir(ROOT, k.id))
                 return self._go(f"/plan/{U(k.id)}", "Plan written")
             if path == "/settings/stop-edge":
                 said = set_stop_edge(data)
@@ -10236,9 +10715,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                       status=400)
                 if parts[2] == "edit":
                     edit_plan(k, data)
+                    _remember(sent, f"/plan/{U(k.id)}", os.path.join(
+                        store.plan_dir(ROOT, k.id), store.PLAN_FILE))
                     said = "Plan saved"
                 elif parts[2] == "update":
                     add_update(k, data)
+                    _remember(sent, f"/plan/{U(k.id)}", os.path.join(
+                        store.plan_dir(ROOT, k.id), store.PLAN_FILE))
                     said = "Update added"
                 elif parts[2] == "void":
                     void_plan(k, data)
@@ -10275,6 +10758,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if t is None:
                     return self._gone("no such trade")
                 add_trade_update(t, data)
+                _remember(sent, f"/trade/{U(t.id)}{keep}", trade_file(t))
                 return self._go(f"/trade/{U(t.id)}{keep}", "Update added")
             if len(parts) == 3 and parts[0] == "trade" and parts[2] == "breakeven":
                 t = next((x for x in journal(True).trades if x.id == parts[1]), None)
@@ -10300,19 +10784,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 close_trade(t, data)
                 # closed from the list of open positions, back on the list
                 back = "/" if one(data, "back") == "/" else f"/trade/{U(t.id)}{keep}"
+                _remember(sent, back, trade_file(t))
                 return self._go(back, "Trade closed")
             if len(parts) == 3 and parts[0] == "account" and parts[2] == "rules":
                 account = save_rules(parts[1], data)
                 return self._go("/accounts", f"{account.name or account.id}: rules saved")
             if path == "/account/new" and one(data, "kind") == "prop":
                 try:
-                    create_account(data)
+                    _, wrote = create_account(data)
                 except (RecordError, ValueError) as e:
                     # a refused form may have changed a cached object before it failed; the next
                     # page must read the files again, not that half-applied copy
                     drop_cache()
                     return self._go("/accounts?m=" + U(str(e)) + "&bad=1")
-                return self._go(f"/account/{U(one(data, 'id').lower())}/rules",
+                rules = f"/account/{U(one(data, 'id').lower())}/rules"
+                _remember(sent, rules, wrote)
+                return self._go(rules,
                                 "Account created, now its rules")
             if path == "/settings/edition" and one(data, "back"):
                 # the switch in the header leaves the reader where they were,
@@ -10372,12 +10859,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         # a refusal is not a toast that fades: it stands on the page
                         return self._go("/accounts?m=" + U(str(e)) + "&bad=1"
                                         + ("&" + at if at else ""))
+                    # an action that writes a record names its file beside the word
+                    message, wrote = (message if isinstance(message, tuple)
+                                      else (message, None))
                     # a short word rides as the toast; a sentence the toast
                     # would cut stands in a card at the top of the page
                     short = len(message) <= 60
                     where = "/accounts" if short else "/accounts?m=" + U(message)
                     if at:
                         where += ("&" if "?" in where else "?") + at
+                    if wrote:
+                        _remember(sent, where, wrote)
                     return self._go(where, message.rstrip(".") if short else "")
             if path == "/report/build":
                 what = one(data, "what", "month")
@@ -10387,13 +10879,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 reports.build(ROOT, journal(True), period, problems=[])
                 return self._go(f"/report/{U(period)}", "Report built")
             if len(parts) == 2 and parts[0] == "report":
-                conclusions = one(data, "conclusions")
+                # None keeps what the report holds (invariant 14)
+                conclusions = (one(data, "conclusions")
+                               if "conclusions" in data else None)
                 had = bool(reports.previous_conclusions(ROOT, parts[1]))
                 reports.build(ROOT, journal(True), parts[1], conclusions=conclusions,
                               problems=[])
                 return self._go(f"/report/{U(parts[1])}",
                                 "Conclusions saved" if conclusions
-                                else "Conclusions cleared" if had else "Report rebuilt")
+                                else "Conclusions cleared" if had and conclusions is not None
+                                else "Report rebuilt")
         except (RecordError, ValueError) as e:
             # a refused form may have changed a cached object before it failed; the next
             # page must read the files again, not that half-applied copy
@@ -10407,7 +10902,8 @@ def refused_page(reason, data):
     back, but not the pictures the form's script put in: they stood in the
     form as fields of their own, and the owner has to know before saving
     again without them."""
-    pasted = any(k.startswith("file_") and any(v) for k, v in data.items())
+    pasted = (not isinstance(reason, PicturesGone)
+              and any(k.startswith("file_") and any(v) for k, v in data.items()))
     shots = ("<p>The pictures pasted into the form are not kept: "
              "paste them again after going back.</p>" if pasted else "")
     back = ('<a href="/" onclick="history.back(); return false">Back to the form</a>'
@@ -10516,12 +11012,32 @@ def detach(platform=os.name, env=os.environ, spawn=subprocess.Popen):
     return True
 
 
+HELP = """usage: plainbook [--background] [BACKUP.plainbook]
+
+Serves the journal at http://localhost:{port} until Ctrl+C.
+
+  BACKUP.plainbook  show what a backup holds, to restore it
+  --background      open no browser, as the autostart does
+  --help            this text
+  --version         the version
+
+PLAINBOOK_PORT sets another port, PLAINBOOK_ROOT another folder of records."""
+
+
 def main(open_browser=False, argv=None):
     """Serves the journal until Ctrl+C. `python3 -m plainbook.server` and the
     autostart units come here and open nothing; the `plainbook` command and the
     downloaded file come through `app` and open the browser. BACKGROUND opens
-    nothing either, whatever the entry, and on Windows leaves no window."""
+    nothing either, whatever the entry, and on Windows leaves no window.
+    Returns the exit code of a start that could not serve, else None."""
     argv = sys.argv[1:] if argv is None else argv
+    # answered before anything is written or a port is taken
+    if "--help" in argv or "-h" in argv:
+        print(HELP.format(port=PORT))
+        return
+    if "--version" in argv:
+        print(__version__)
+        return
     background = BACKGROUND in argv
     if background and detach():
         return
@@ -10540,6 +11056,11 @@ def main(open_browser=False, argv=None):
     except OSError as e:
         # the second double-click on the file should show the journal that is
         # already running, not a traceback
+        if not is_plainbook(PORT):
+            print(f"Plainbook could not take port {PORT} ({e.strerror or e}), and "
+                  f"what holds it is not Plainbook: set PLAINBOOK_PORT to another "
+                  f"number.")
+            return 1
         print(f"Plainbook could not take port {PORT} ({e.strerror or e}): "
               f"it is probably already running at {url}")
         if given:
@@ -10547,8 +11068,10 @@ def main(open_browser=False, argv=None):
         elif show:
             open_journal(url)
         return
-    print(f"Plainbook: {url}  (Ctrl+C to stop)")
-    print(f"records: {ROOT}")
+    # flushed: into a file or a pipe they would sit in the buffer as long as
+    # the server runs
+    print(f"Plainbook: {url}  (Ctrl+C to stop)", flush=True)
+    print(f"records: {ROOT}", flush=True)
     if given or show:
         t = (threading.Timer(0.5, hand_over, [url, os.path.abspath(given)]) if given
              else threading.Timer(0.5, open_journal, [url]))
@@ -10563,8 +11086,8 @@ def main(open_browser=False, argv=None):
 def app():
     """The entry of the `plainbook` command and of the downloaded file: the
     same server, with the browser opened on it."""
-    main(open_browser=True)
+    return main(open_browser=True)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

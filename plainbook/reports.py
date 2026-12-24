@@ -73,14 +73,14 @@ def period_of(moment, kind):
     """The month or the quarter a moment falls in, as a period id."""
     if kind == "quarter":
         return stats.quarter(moment)
-    return f"{moment:%Y-%m}"
+    return stats.month(moment)
 
 
 def period_months(period):
     """'2026-Q3' -> ('2026-07', '2026-09'): the months the journal filters by."""
     start, end, _ = parse_period(period)
     last = end - timedelta(days=1)
-    return f"{start:%Y-%m}", f"{last:%Y-%m}"
+    return stats.month(start), stats.month(last)
 
 
 def trades_of_period(journal, period, shelf=None):
@@ -589,15 +589,24 @@ def build(root, journal, period, conclusions=None, problems=None):
 def _keep_undecodable(file):
     """The conclusions of a file that is not UTF-8 were read with their bad
     bytes replaced, and the rebuild writes that text back: the original is
-    copied beside it first, once, so nothing the owner typed is lost."""
-    if not os.path.isfile(file) or os.path.exists(file + ".bak"):
+    copied beside it first, so nothing the owner typed is lost. A copy with
+    the same bytes is not made again; one with others is kept as well, for a
+    file can be saved in that encoding twice."""
+    if not os.path.isfile(file):
         return
     with open(file, "rb") as f:
         raw = f.read()
     try:
         raw.decode("utf-8")
     except UnicodeDecodeError:
-        shutil.copy2(file, file + ".bak")
+        copy, n = file + ".bak", 1
+        while os.path.exists(copy):
+            with open(copy, "rb") as f:
+                if f.read() == raw:
+                    return
+            n += 1
+            copy = f"{file}.bak-{n}"
+        shutil.copy2(file, copy)
 
 
 def is_period(period):

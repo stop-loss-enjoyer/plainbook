@@ -49,14 +49,15 @@ its size, and the reasoning behind it. Most journals are web services.
 TradeZella, Edgewonk, TraderSync, Tradervue and TradesViz keep your trades in
 their database, and where they import trades on their own, it is with a
 read-only login to your broker account kept on their servers, or with a sync
-running inside MetaTrader. All of them are paid, a few hundred dollars a year;
-where there is a free tier, it is for stocks only and capped. A beginner does
+running inside MetaTrader. The free plans some of them offer are capped, and
+the paid plans run up to a few hundred dollars a year. A beginner does
 not always have that to spare, and a trader who has paid it for years can keep
 a journal for nothing.
 
 Plainbook is a small program that serves a web interface on your own machine
 and writes plain files into a folder. It costs nothing and has no account. It
-makes no network request at all, because there is no code in it that could.
+never talks to another machine: the only address it listens on or connects to
+is 127.0.0.1.
 If the project disappears tomorrow, your records stay exactly as they are:
 text you can read in any editor, images you can open in any viewer.
 
@@ -191,8 +192,9 @@ grade, opportunity quality, the focus you are working on, the trading
 process, what went well, errors, the best trade, and a trades assessment
 where every trade of the day gets its mark next to its result, the result
 offered by the journal. The PnL of the day is filled in from the trades you
-closed and stays yours to change. The weekly card does the same for a
-trading week, with the progress on the focus and the key lesson of the week.
+closed and stays yours to change. The weekly card reviews a trading week, its
+PnL counted from the trades entered that week, with the progress on the focus
+and the key lesson of the week.
 **+ DRC** and **+ WRC** in the header of the front page open them, and the
 **Cards** tab lays them out as a calendar of a quarter on one screen: every
 day with its card, the days you traded without one, and the weekly card at the
@@ -360,7 +362,8 @@ matches what is on the machine.
 carries one file per system: `Plainbook-<version>-windows.exe`,
 `Plainbook-<version>-macos-arm64.zip` (Apple silicon, unzip it first),
 `Plainbook-<version>-macos-x86_64.zip` (a Mac with an Intel processor) and
-`Plainbook-<version>-linux-x86_64` (run `chmod +x` on it once). Inside is
+`Plainbook-<version>-linux-x86_64` (run `chmod +x` on it once; it needs glibc
+2.35 or newer, as in Ubuntu 22.04 and Debian 12). Inside is
 this same source, unchanged, packed together with a Python interpreter, so
 no Python is needed on the machine. Run it: a small window says where the
 journal is, and the journal opens in the browser, as a window of its own
@@ -548,15 +551,17 @@ planned, the best price the MFE and the worst the MAE, whatever the pair.
 **Profit factor** = the money of the winning trades / the money of the losing
 ones, fees and sizes included; the payoff says the same in R.
 
-**EV** = Σ R / closed trades: the expectancy, what a trade brought on average,
+**EV** = Σ R / closed trades with a measured R: the expectancy, what a trade
+brought on average,
 in R. Unlike the winrate, it counts the break-evens: a trade closed at zero
 still paid its commission and never comes back at exactly zero R. It stands
 to the right of every winrate on the front page, and is a column of every
 table on the Statistics tab and in the reports.
 
 **A period is what closed in it.** A report, the current-period tile on the
-front page and the cards count the trades that closed in the period, the way
-a broker states a month. The list of trades groups by entry, because a
+front page and the daily cards count the trades that closed in the period, the
+way a broker states a month. A weekly card counts the trades entered in its
+week, so a swing is graded in the week it was taken. The list of trades groups by entry, because a
 journal is read by the decisions in it.
 
 **Total R instead of a total in dollars.** With more than one account, a
@@ -571,7 +576,7 @@ arrangement is the same one that makes the journal private and durable: plain
 files, no dependencies, a small surface. There is no package manager, no
 lockfile and no build step, so an agent that can run `python3` can run the
 whole project. The tests, more than five hundred of them with no fixtures
-and no network, finish in about half a minute. [AGENTS.md](AGENTS.md) holds
+and no network, finish in under a minute. [AGENTS.md](AGENTS.md) holds
 the map of the code, the invariants that must not be broken, recipes for the
 usual tasks, and the traps that have already bitten this project, each with the reason it
 exists. A guard, `tools/check_public.py`, refuses a push that would carry
@@ -604,7 +609,7 @@ sync and, for most of them, a mobile app.
 of its firm, and the journal says where the account stands against them.
 
 **Does it need the internet?** No. It runs on your machine, reads and writes
-a folder, and makes no network request at all. The server binds `127.0.0.1`,
+a folder, and sends nothing to another machine. The server binds `127.0.0.1`,
 refuses requests under a host name or from an origin that is not its own,
 and has no authentication, so
 it is for your own machine and should never be put behind a public address.

@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
 
 import import_csv
 from plainbook import store
-from plainbook.model import Account
+from plainbook.model import Account, Trade
 
 PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
@@ -76,6 +76,15 @@ class ImportCase(unittest.TestCase):
             except SystemExit as e:                 # a refusal, with its reason
                 code = e
         return code, out.getvalue()
+
+    def test_the_styles_of_the_trades_already_there_stay_offered(self):
+        store.save_trade(self.root, Trade(
+            id="2026-07-01-01-eurusd", account="broker", pair="EURUSD",
+            direction="long", style="breakout", opened=datetime(2026, 7, 1)))
+        self.run_import()
+        words = store.all_words(self.root, "styles")
+        self.assertIn("breakout", words)
+        self.assertIn("EMT prop", words)
 
     def test_every_row_becomes_a_trade_the_interface_could_have_written(self):
         code, out = self.run_import()
@@ -155,6 +164,77 @@ class ImportCase(unittest.TestCase):
         code, _ = self.run_import("--note", "Nope")
         self.assertIsInstance(code, SystemExit)
         self.assertIn("Nope", str(code))
+
+
+class WithoutIdsCase(unittest.TestCase):
+    """A table with no id column: which rows are trades of their own."""
+
+    STOPS = [["EURUSD", "long", "2026-03-02 09:00", "2026-03-02 10:00", "Lose", "-100"],
+             ["EURUSD", "short", "2026-03-02 14:00", "2026-03-02 15:00", "Lose", "-100"],
+             ["GBPUSD", "long", "2026-03-03 09:00", "2026-03-03 10:00", "BE", "0"],
+             ["GBPUSD", "short", "2026-03-03 14:00", "2026-03-03 15:00", "BE", "0"]]
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="pb-import-")
+        self.addCleanup(shutil.rmtree, self.root)
+        os.makedirs(os.path.join(self.root, "journal"))
+        store.save_account(self.root, Account(id="broker", start_balance=10000))
+
+    def run_import(self, rows, *extra):
+        path = os.path.join(self.root, "trades.csv")
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["Pair", "Side", "In", "Out", "Result", "PnL"])
+            w.writerows(rows)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            import_csv.main([path, "--root", self.root, "--account", "broker",
+                             "--pair", "Pair", "--direction", "Side", "--style", "Result",
+                             "--entry", "In", "--exit", "Out", "--result", "Result",
+                             "--pnl", "PnL", *extra])
+        return out.getvalue()
+
+    def opened(self):
+        return sorted((t.opened, t.direction) for t in store.all_trades(self.root))
+
+    def test_two_stops_of_one_size_on_one_day_are_two_trades(self):
+        self.assertIn("4 rows read, 4 would write", self.run_import(self.STOPS, "--dry-run"))
+        out = self.run_import(self.STOPS)
+        self.assertIn("4 rows read, 4 written, 0 already in the journal", out)
+        self.assertIn("4 trades, PnL -200.00", out)
+        # again: nothing, and the rows are named
+        out = self.run_import(self.STOPS)
+        self.assertIn("4 rows read, 0 written, 4 already in the journal", out)
+        self.assertIn("already in the journal, not written: rows 2, 3, 4, 5", out)
+        self.assertEqual(len(self.opened()), 4)
+
+    def test_a_trade_added_to_the_table_later_comes_in(self):
+        self.run_import(self.STOPS)
+        # earlier in the day than the ones the journal has: it is the one to write
+        new = ["EURUSD", "long", "2026-03-02 08:00", "2026-03-02 08:30", "Lose", "-100"]
+        out = self.run_import([new] + self.STOPS)
+        self.assertIn("5 rows read, 1 written, 4 already in the journal", out)
+        self.assertEqual(self.opened()[0], (datetime(2026, 3, 2, 8, 0), "long"))
+        self.assertEqual(len(set(self.opened())), 5)
+
+    def test_the_rows_an_import_of_1_15_0_dropped_come_in(self):
+        self.run_import([self.STOPS[0], self.STOPS[2]])
+        self.assertIn("4 rows read, 2 written, 2 already in the journal",
+                      self.run_import(self.STOPS))
+        self.assertEqual(len(set(self.opened())), 4)
+
+    def test_an_equal_row_is_a_repeat_and_is_named(self):
+        out = self.run_import(self.STOPS + [self.STOPS[1]])
+        self.assertIn("5 rows read, 4 written, 0 already in the journal, "
+                      "1 repeated in the table", out)
+        self.assertIn("repeated in the table, not written: row 6", out)
+
+    def test_a_trade_whose_hour_was_corrected_is_not_written_again(self):
+        self.run_import(self.STOPS)
+        t = store.all_trades(self.root)[0]
+        t.opened = t.opened.replace(minute=5)
+        store.save_trade(self.root, t)
+        self.assertIn("0 written, 4 already in the journal", self.run_import(self.STOPS))
 
 
 if __name__ == "__main__":

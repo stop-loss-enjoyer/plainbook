@@ -24,9 +24,9 @@ NARRATIVES = ("bullish", "bearish", "neutral", "no trade")
 # are edited in the interface and kept in journal/vocabulary.md, and these are
 # what a journal starts with. A trade is not checked against them, because a
 # word taken out of a list must still load in the trades that carry it.
-STYLES = ("swing", "EMT", "EMT prop")
+STYLES = ("swing", "intraday", "scalp")
 TIMEFRAMES = ("M15", "H1", "H4", "D1")
-EXECUTION = ("Market Entry", "IDM", "SNR", "FVG")
+EXECUTION = ("market", "limit", "stop")
 
 PAIR_NOT_SET = "pair not set"
 

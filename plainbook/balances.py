@@ -233,12 +233,16 @@ class Journal:
         or every deposit while it has none. An account opened at 0 and funded
         by a deposit is measured from that deposit; money moved in or out
         once trading began moves nothing."""
+        return self._start(account_id) + sum(
+            c.amount for c in self._funding(account_id))
+
+    def _funding(self, account_id):
+        """The deposits `base` counts."""
         first = next((t.opened for t in self.trades
                       if t.account == account_id and t.opened), None)
-        return self._start(account_id) + sum(
-            c.amount for c in self.adjustments
-            if c.account == account_id and c.kind == "deposit" and c.day
-            and (first is None or c.day.date() <= first.date()))
+        return [c for c in self.adjustments
+                if c.account == account_id and c.kind == "deposit" and c.day
+                and (first is None or c.day.date() <= first.date())]
 
     def daily_limit(self, account_id):
         """The daily loss limit in money: as typed, or its percent of the base,
@@ -260,23 +264,21 @@ class Journal:
         start, end, found = self.firm_day(a, now)
         p = PropState(account=a, day_from=start, day_until=end, zone_found=found,
                       daily_limit=self.daily_limit(account_id))
-        # A date alone belongs to the firm's day that holds the middle of it
-        # (start + 12h): for a day that starts at 17:00 that is the day it ends
-        # on, so a loss dated the 7th is not "today" again after the new day
-        # has begun that evening.
-        anchor = (start + timedelta(hours=12)).date()
+        # A date alone belongs to the firm's day that holds its noon: for a day
+        # that starts at 17:00 that is the day it ends on, so a loss dated the
+        # 7th is not "today" again after the new day has begun that evening. A
+        # date has one noon, so it is never in two of the firm's days, not even
+        # where a clock change moves their start across midday.
+        def held(moment, timed):
+            return start <= (moment if timed else _noon(moment)) < end
         for t in self.trades:
             if t.account != account_id or t.is_open or t.closed is None:
                 continue
-            inside = (start <= t.closed < end if t.closed_time
-                      else t.closed.date() == anchor)
-            if inside:
+            if held(t.closed, t.closed_time):
                 p.today += t.pnl or 0.0
         for c in self.adjustments:
             if c.account == account_id and c.kind == "fee":
-                inside = (start <= c.day < end if getattr(c, "day_time", False)
-                          else c.day.date() == anchor)
-                if inside:
+                if held(c.day, getattr(c, "day_time", False)):
                     p.today += c.amount
         p.today = _cents(p.today)
         p.at_risk = _cents(self.open_risk(account_id))
@@ -284,24 +286,28 @@ class Journal:
         p.made = _cents(self.result(account_id))
         # Trading days are the firm's days, not the calendar's: an entry
         # at 18:00 and one at 10:00 the next morning share a day that starts
-        # at 17:00. An entry with no hour can only go by its date.
+        # at 17:00. An entry with no hour goes by the noon of its date.
         keys = set()
         for t in self.trades:
             if t.account != account_id or not t.opened:
                 continue
-            if t.opened_time:
-                s, e, _ = self.firm_day(a, t.opened)
-                keys.add((s if s.hour < 12 else e).date())
-            else:
-                keys.add(t.opened.date())
+            moment = t.opened if t.opened_time else _noon(t.opened)
+            keys.add(self.firm_day(a, moment)[0])
         p.days = len(keys)
         if a.max_loss is not None:
-            high = running = a.start_balance
-            for e in sorted(self._events(), key=lambda e: e[0]):
-                if e[2] == account_id:
-                    running += e[3]
-                    high = max(high, running)
             base = self.base(account_id)
+            # the walk starts from the base and leaves out what the base holds:
+            # a deposit of the evening came after a close of the same day, and
+            # the high was that much short
+            high = running = base
+            funding = {c.id for c in self._funding(account_id)}
+            events = [(c.day, c.amount) for c in self.adjustments
+                      if c.account == account_id and c.id not in funding]
+            events += [(t.closed, t.pnl or 0.0) for t in self.trades
+                       if t.account == account_id and not t.is_open and t.closed]
+            for _, amount in sorted(events, key=lambda e: e[0]):
+                running += amount
+                high = max(high, running)
             floor = base - a.max_loss
             if a.max_loss_mode == "trailing":
                 floor = high - a.max_loss
@@ -347,6 +353,10 @@ class Journal:
             b += amount
             points.append((day, b))
         return points
+
+
+def _noon(day):
+    return day.replace(hour=12, minute=0, second=0, microsecond=0)
 
 
 def _before(event, trade):

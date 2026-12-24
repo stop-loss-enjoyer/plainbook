@@ -34,9 +34,12 @@ than it was.
 
 ## A new trade
 
-**+ Trade** in the header of the front page. The fields:
+**+ Trade** in the header of the front page. With no account yet it asks you to
+make one on the Accounts tab first. The fields:
 
-- **account**: archived accounts are not offered.
+- **account**: archived accounts are not offered. When a limit of a prop
+  account is reached, the form of a new trade says so in red under the fields;
+  nothing is refused.
 - **pair**: the list under the field carries the same flags the journal does,
   and it opens and shuts on a click on the field. It holds your pairs and the
   ones you have traded. Typing filters it, and from the first letter it also
@@ -47,7 +50,7 @@ than it was.
   and `EURUSD` are one pair.
 - **direction**, **style**, **entry TF**: the styles and the timeframes come
   from your own lists, edited on the Accounts tab.
-- **risk, % or money**: the risk as a percent of the computed balance of
+- **risk, % or money as 150$**: the risk as a percent of the computed balance of
   the account at the entry, or as a sum of money with a currency sign or code
   beside it: `150$`, `$150`, `150 usd`. The line under the field says what
   the other one is, `= 150 $ of 10 000 $` for a percent and `= 1.5% of
@@ -60,7 +63,10 @@ than it was.
   trade page shows both. Type digits without separators of thousands, `1250.50`
   or `1250,50`, never `1,250.50` or `1.250,50`; a lone comma is read as the
   decimal point, and a comma beside a point is refused with a line that says
-  so. The field starts at the risk
+  so. So is a sum of money with a comma before exactly three digits, here and
+  in every other field of money: `10,000` can be ten or ten thousand. A bare
+  number above 100 is refused as well, since it is most likely money without
+  its sign: type `150$`, or `150%` if you mean it. The field starts at the risk
   of your last trade on that account and follows the account until you type
   a figure yourself; a duplicate's risk starts at the last trade of its own
   account and takes money the same way, against its own balance.
@@ -85,7 +91,10 @@ than it was.
   price, so the line beside the fields says the RR of the target while you
   type, whatever the pair. A stop on the wrong side of the entry is refused.
   Under a playbook with a *least RR* limit, the frame of its checklist
-  compares the RR typed to it and turns red below it.
+  compares the RR typed to it and turns red below it. The stop field is the
+  **stop, as planned**: when you move the stop of a running trade, press
+  **Breakeven** or write an **Update**, and leave the field as it was, or the
+  RR planned and 1 R by price are rewritten.
 
 Below is the idea block: timeframe, text and screenshots. **+ idea block** adds
 another one when the idea rests on several timeframes.
@@ -157,8 +166,10 @@ laid out in [PLAYBOOK.md](PLAYBOOK.md).
   skipped.
 - **limits**: a row each, **+ limit** adds one and the cross takes one
   away. A value is a plain number, the unit stands in the label, and the
-  loss per week is written as a positive number. The first five kinds are
-  counted above the checklist of a new trade: risk per trade, trades per
+  loss per week is written as a positive number. A unit typed after the
+  number, as in `3R`, is read too; trades per week and per month, loss per
+  week and positions open refuse a new value that is not a number. The first
+  five kinds are counted above the checklist of a new trade: risk per trade, trades per
   week and per month, loss per week in R, positions open at once. The
   longest hold and the least RR are shown on the page and left for the
   review. *Other* takes a name of your own and is shown as written; the name of a
@@ -241,7 +252,8 @@ the playbook says later.
 
 Editing a trade shows its checklist as it was ticked. A trade tied to a
 playbook later, with no checklist, says so on its page; tick the rules in
-its form to record them, or leave them alone and it stays as it is.
+its form to record them, the setup first where the playbook names any, or leave
+them alone and it stays as it is.
 
 **At the close.** The form that closes a trade shows the management rules
 of its playbook under the outcome, a box each. Tick what was held; the rules
@@ -315,7 +327,8 @@ was supposed to happen.
 
 - **title, pair, narrative**: a name of your own, the instrument, and what you
   expect: bullish, bearish, neutral or no trade. A decision not to trade is a
-  plan as well.
+  plan as well. A new plan with no pair, no title, no text and no screenshot
+  is not saved.
 - **from** and **until**: the days the plan covers. Until is left empty for a
   plan that lives one day. The tab keeps two tables: **Current** holds the
   plans that cover today and the ones whose first day has not come, with the
@@ -441,7 +454,7 @@ account counts only the trades that can still lose. Two spellings stand for
 two things in this journal: *breakeven* is the stop moved to the entry, and
 *break-even* (BE in the lists) is a trade that ended at zero. The page of the trade says since
 when, and the line stays on a closed trade as the history of its stop.
-**Risk back** puts the risk where it was, for a stop moved by mistake. The
+**Undo breakeven** puts the risk where it was, for a stop moved by mistake. The
 playbook limits are not touched: a trade at breakeven is still a position
 open at once, and the loss of the week is counted from closed trades only.
 
@@ -549,7 +562,10 @@ closes it.
   the **Trash** card on the Accounts tab lists everything deleted and
   **Restore** puts it back, screenshots and all. A record written again
   under the same id in the meantime is never overwritten: the one in the trash
-  stays there until you sort it out by hand.
+  stays there until you sort it out by hand. A screenshot taken off a record
+  that stays goes to `.trash` as well, as a file named `screenshot-` with the
+  record and the day; the card does not list it, so put it back by adding the
+  file to the record again.
 
 ## The daily card
 
@@ -715,8 +731,8 @@ trades has nothing to count and shows the number written on it.
   trades held that way. The daily loss limit of the account, when it counts
   the risk of open trades, stops counting them: with three trades at
   breakeven and two fresh ones, its row on the Accounts tab counts the risk of
-  the two, in money, and says how many stand at breakeven. Pressed by mistake, **Risk back** on the page of the trade
-  undoes it. The R of the trade is still measured against the risk it was
+  the two, in money, and says how many stand at breakeven. Pressed by mistake, **Undo breakeven** on the page of the
+  trade undoes it. The R of the trade is still measured against the risk it was
   opened with, whatever happened to the stop later.
 - **Summary tiles**: the current period, the size of the selection, the
   winrates with the **EV** to the right of each, and the total R.
@@ -769,7 +785,8 @@ commission, the spread and the opportunity spent, is visible in the sum and
 in the EV, where break-evens count like everything else. Under the winrate stand three numbers:
 wins in green, losses in red, break-evens in yellow.
 
-**EV** = Σ R / the number of closed trades: what a trade brought on average,
+**EV** = Σ R / the number of closed trades with a measured R: what a trade
+brought on average,
 in R. It stands to the right of every winrate. Unlike the winrate, it counts the
 break-evens: a trade closed at zero still paid its commission and swap and never
 comes back at exactly zero R, so leaving it out would flatter the figure. Hover
@@ -1097,6 +1114,11 @@ becomes a record with a date, in `journal/adjustments/` with the kind
 `reconciliation`, next to the deposits, withdrawals and fees. If there is
 nothing to correct, the journal says so and writes nothing.
 
+Today's correction counts from now: on a day you have already entered a trade
+it is written with its hour, so that trade keeps its balance at entry and its
+R. A trade of today entered without its hour, and the trades of an earlier day
+you date a correction to, still count it as made before them.
+
 ## Accounts and pairs
 
 The **Accounts** tab.
@@ -1135,7 +1157,11 @@ The **Accounts** tab.
     has closed at; *trailing to start* the same until the floor reaches the
     start balance, where it stays. For an account opened at 0 and funded by a
     deposit, the start is the start balance plus the deposits up to the first
-    trade; money moved in or out afterwards does not move the floor;
+    trade, and money moved in or out afterwards does not move it. The highest
+    balance is the balance itself: a payout does not lower a trailing floor, so
+    the room under it shrinks by what you took out, and a deposit that makes a
+    new high lifts it. If your firm gives you a new account after a payout,
+    with its floor back at the beginning, make a new account here too;
   - **profit target**, what the account has to make, money moved in and out
     aside, and **min trading days**, the days a trade was entered on;
   - **the firm's day**: the hour it begins and on whose clock, since many firms
@@ -1149,10 +1175,12 @@ The **Accounts** tab.
   loss and how far the balance stands above it, now and at the stops of the
   open trades; the target and how much of it is made; the trading days
   against the ones required; and when every rule is met, that the target is
-  made. The lines turn amber at four fifths of a limit and red when one is
-  reached. When the daily limit is reached only because of the risk still open
+  made. The line of a limit turns amber at four fifths of it and red when it
+  is reached. When a limit is reached only because of the risk still open
   at the stops, its line says **reached at the stops**, and "every rule met" is
-  not shown until that risk is gone.
+  not shown until that risk is gone. An account opened at 0 whose deposit is
+  dated after its first trade has nothing for a percent or a max loss to be
+  measured from, and the row says so: date the deposit on or before that trade.
 - **The journal's clock** is the clock the times of your trades are written
   in. Empty is this computer's, which is right when you write the times you
   see on your own watch; a trader who copies them from a terminal running on
@@ -1633,7 +1661,8 @@ still yours in the same shape.
 Three service folders sit next to the journal: `.trash` (what was deleted,
 and the journals a restore replaced; a removed card picture is not listed on
 the Trash card of Accounts, and is put back by moving the file into
-`card-pictures`), `.drafts` (screenshots from forms that
+`card-pictures`; nor is a screenshot taken off a record, and neither goes into a
+backup), `.drafts` (screenshots from forms that
 were never submitted, swept after a day) and `.restore` (a backup file being
 looked at on the restore page, unpacked there until you take it or cancel;
 once a day old it is cleared at the next start or the next restore).
@@ -1674,14 +1703,26 @@ drive is worth having too.
   terminal, `python3 tools/check_journal.py` prints the same list, for the
   folder that holds `journal/` given as an argument, or for `PLAINBOOK_ROOT`
   when none is given.
+- **A save says Already saved, not written twice.** The same form came a
+  second time, by a double click or by Back and Save with nothing changed, and
+  the first one is in the journal. Change a field, or open a fresh form, and it
+  is a save of its own. Once the first record was deleted, or an update taken
+  out in Edit, the same form writes it again.
 - **A save says Not saved.** A field held something the journal cannot
-  read, a letter in a number, a comma and a point together in an amount or a
-  minus in the risk; the page says which.
-  **Back to the form** returns with what you typed; a screenshot pasted into
-  the form has to be pasted again. A form on the Accounts tab (an account,
+  read, a letter in a number, a comma and a point together in an amount, a
+  minus in the risk or a year outside 1900 to 8999; the page says which.
+  **Back to the form** returns with what you typed, the Prices fold open when
+  it holds a price; a screenshot pasted into the form has to be pasted again.
+  A form reached again with Back after it was saved, or left open in a second
+  tab, is refused when the screenshots of the record have changed since; the
+  page says whether to open the record afresh or to paste the screenshot again.
+  A form on the Accounts tab (an account,
   money in and out, a pair or a list) says it on top of that tab instead, and
   the form below is empty again, so type the line once more.
 - **Deleted the wrong thing.** The Trash card on the Accounts tab, **Restore**.
 - **Restored the wrong backup.** The Backup card on the Accounts tab lists
   the journal that was replaced; **Put back** returns it.
-- **Port 8778 is taken.** Set another one through `PLAINBOOK_PORT`.
+- **Port 8778 is taken.** By a journal already running, a second start shows
+  that one. By another program, it says so, hands it nothing and stops: set
+  another port through `PLAINBOOK_PORT`. `plainbook --help` lists what the
+  command takes, `plainbook --version` says which one it is.

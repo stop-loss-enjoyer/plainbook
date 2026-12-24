@@ -31,8 +31,8 @@ BarWidget {
   readonly property string state: up ? "ok" : "down"
 
   function glyphFor(s) {
-    if (s === "down") return ""     // nf-fa-chain-broken
-    return ""                       // nf-fa-book
+    if (s === "down") return "\uf127"     // nf-fa-chain-broken
+    return "\uf02d"                       // nf-fa-book
   }
 
   function refresh() {

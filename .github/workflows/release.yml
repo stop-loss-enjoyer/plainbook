@@ -18,8 +18,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: the tag of an existing release to build the files for
+        description: the tag of an existing release, or a branch for a trial
         required: true
+      # a trial builds and starts every file and touches no release: PyPI does
+      # not wait for these builds, so a system that no longer packs has to be
+      # found before the tag and not after it
+      attach:
+        description: attach the files to the release (off for a trial)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -41,24 +48,50 @@ jobs:
           # the Macs with an Intel processor, which the arm64 file does not run on
           - os: macos-15-intel
             suffix: macos-x86_64
-          # the oldest Ubuntu GitHub still runs: a file packed on a newer one
-          # asks for a newer glibc and does not start on Ubuntu 22.04
-          - os: ubuntu-22.04
+          # packed inside Ubuntu 22.04: a file asks for the glibc of the system
+          # it was packed on, and one packed on a newer system does not start
+          # on Ubuntu 22.04 or Debian 12. A container, because GitHub removes
+          # its ubuntu-22.04 runner in April 2027
+          - os: ubuntu-24.04
+            container: ubuntu:22.04
             suffix: linux-x86_64
     runs-on: ${{ matrix.os }}
+    # empty on the other rows, which run on the machine itself
+    container: ${{ matrix.container }}
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
+      # the image is bare: git has to be there before the checkout, or the
+      # checkout comes without a repository; curl asks the file for its page,
+      # and PyInstaller reads the libraries with objdump of binutils
+      # node and jq are left out: the tests that need them skip here and run in
+      # tests.yml
+      - name: what the bare Ubuntu image lacks
+        if: matrix.container
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git binutils
+          # the tool cache of the ubuntu-24.04 machine is mounted into the
+          # container, and the Python kept there asks for its newer glibc:
+          # setup-python is sent to a folder of the container's own
+          echo "AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag }}
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      # the container runs as root and the checkout belongs to the user of the
+      # machine; git refuses such a repository until it is told to trust it
+      - name: git reads the checkout inside the container
+        if: matrix.container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       # tzdata goes into the file and not into the source: the clocks of the
       # prop firms have names Python on Windows cannot read without it. It is
       # installed before the tests, so the file is tested with what it carries
-      - run: python -m pip install pyinstaller==6.22.3 tzdata==2026.4
+      - run: python -m pip install pyinstaller==6.22.3 tzdata==2026.6
       - name: the tests, on the Python that goes into the file
         run: python -m unittest discover -s tests
       - name: one file
@@ -66,10 +99,22 @@ jobs:
       - name: name it after the release
         shell: bash
         run: |
-          OUT="Plainbook-${TAG#v}-${{ matrix.suffix }}"
+          NAME="${TAG#v}"         # a branch may hold a slash, a file name may not
+          OUT="Plainbook-${NAME//\//-}-${{ matrix.suffix }}"
           if [ -f dist/Plainbook.exe ]; then mv dist/Plainbook.exe "$OUT"; else mv dist/Plainbook "$OUT"; fi
           chmod +x "$OUT"
           echo "OUT=$OUT" >> "$GITHUB_ENV"
+          # what the page has to show: the version of the tag, or for a branch,
+          # which names none, the one the code carries
+          case "$TAG" in
+            v[0-9]*[!0-9.]*) VERSION= ;;
+            v[0-9]*) VERSION="${TAG#v}" ;;
+            *) VERSION= ;;
+          esac
+          if [ -z "$VERSION" ]; then
+            VERSION=$(python -c "import plainbook; print(plainbook.__version__)" | tr -d '\r')
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
       - name: the file starts and serves the front page
         shell: bash
         run: |
@@ -79,7 +124,7 @@ jobs:
             sleep 1
           done
           grep -q "Plainbook" page.html
-          grep -q "${TAG#v}" page.html
+          grep -q "$VERSION" page.html
           kill %1
       # what an autostart shortcut starts (desktop/plainbook-startup.ps1): the
       # file hands the journal to a copy of itself with no window and returns
@@ -93,18 +138,20 @@ jobs:
             curl -sf http://127.0.0.1:8898/ > page.html && break
             sleep 1
           done
-          grep -q "${TAG#v}" page.html
+          grep -q "$VERSION" page.html
           taskkill //F //IM "$OUT"
       - name: the macOS file keeps its permission inside a zip
         if: runner.os == 'macOS'
         run: |
           zip "$OUT.zip" "$OUT"
           echo "OUT=$OUT.zip" >> "$GITHUB_ENV"
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      # a trial is not signed: only what a release carries is vouched for
+      - if: github.event_name == 'release' || inputs.attach
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ env.OUT }}
       # the file travels to the next job as it is, the zip of macOS included
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.suffix }}
           path: ${{ env.OUT }}
@@ -112,6 +159,7 @@ jobs:
 
   upload:
     needs: build
+    if: github.event_name == 'release' || inputs.attach
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -121,7 +169,7 @@ jobs:
       # there is no checkout here for gh to find the repository in
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           merge-multiple: true

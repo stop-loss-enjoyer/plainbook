@@ -306,6 +306,21 @@ class ImportCase(unittest.TestCase):
         with self.assertRaises(import_csv.RowError):
             import_csv.parse_money("1,2,3", True)
 
+    def test_decimal_comma_refuses_what_could_be_thousands(self):
+        # 1.234 of such a table is a thousand, and was read as 1.234
+        for text in ("1.234", "-12.345.678", "1,234.50", "1.5,3", "1.23,4"):
+            with self.subTest(text=text), self.assertRaises(import_csv.RowError):
+                import_csv.parse_money(text, True)
+        for text, value in (("1.234,50", 1234.5), ("-12.345.678,9", -12345678.9),
+                            ("12.5", 12.5), ("0.250", 0.25), ("1234.567", 1234.567),
+                            (",5", 0.5), ("1 234,5", 1234.5)):
+            with self.subTest(text=text):
+                self.assertEqual(import_csv.parse_money(text, True), value)
+        self.table([self.row("2026-05-05", pnl="1.234")])
+        code, out = self.run_import("--decimal-comma")
+        self.assertIsInstance(code, SystemExit)
+        self.assertIn("row 2", out)
+
     def test_a_pnl_with_a_point_or_none_is_as_before(self):
         self.table([self.row("2026-05-05", pnl="$1250.50"),
                     self.row("2026-05-06", pnl="-300", pair="GBPUSD")])
@@ -326,7 +341,8 @@ class ImportCase(unittest.TestCase):
                     self.row("2026-05-05", ident="n1")])
         code, out = self.run_import()
         self.assertEqual(code, 0, out)
-        self.assertIn("2 rows read, 1 written, 1 already in the journal", out)
+        self.assertIn("2 rows read, 1 written, 0 already in the journal, "
+                      "1 repeated in the table", out)
         self.assertEqual(len(store.all_trades(self.root)), 1)
 
     def test_the_same_row_twice_without_an_id_is_written_once(self):
@@ -334,14 +350,16 @@ class ImportCase(unittest.TestCase):
                     self.row("2026-05-06", pair="GBPUSD")])
         code, out = self.run_import()
         self.assertEqual(code, 0, out)
-        self.assertIn("3 rows read, 2 written, 1 already in the journal", out)
+        self.assertIn("3 rows read, 2 written, 0 already in the journal, "
+                      "1 repeated in the table", out)
         self.assertEqual(len(store.all_trades(self.root)), 2)
 
     def test_a_dry_run_counts_a_repeated_row_the_way_the_run_does(self):
         self.table([self.row("2026-05-06"), self.row("2026-05-06")])
         code, out = self.run_import("--dry-run")
         self.assertEqual(code, 0, out)
-        self.assertIn("2 rows read, 1 would write, 1 already in the journal", out)
+        self.assertIn("2 rows read, 1 would write, 0 already in the "
+                      "journal, 1 repeated in the table", out)
         self.assertEqual(store.all_trades(self.root), [])
 
     def test_the_lose_with_a_gain_check_still_names_its_row(self):
@@ -404,6 +422,17 @@ class CheckJournalCase(unittest.TestCase):
         self.assertIn("NO ACCOUNT 2026-01-05-01-eurusd", out)
         self.assertIn("'ghost'", out)
         self.assertIn("1 with no account", out)
+
+    def test_a_close_with_no_date_is_to_look_at_and_not_without_an_r(self):
+        t = self.trade("broker")
+        t.result, t.pnl, t.closed = "Lose", -100.0, None
+        store.save_trade(self.root, t)
+        code, out = run_tool("check_journal.py", self.root)
+        self.assertEqual(code, 1, out)
+        self.assertIn("LOOK AT journal/trades/2026-01-05-01-eurusd/trade.md: "
+                      "closed with no exit date", out)
+        self.assertIn("1 to look at", out)
+        self.assertNotIn("NO R", out)
 
     def test_a_trade_of_a_known_account_is_not(self):
         self.trade("broker")

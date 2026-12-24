@@ -97,7 +97,7 @@ ws.onmessage = e => {
     if (m.method === "Log.entryAdded" && m.params.entry.level === "error") {
       // the one 400 the run provokes on purpose (step 6) is not an error of the page
       const expected = expect400 && /status of 400/.test(m.params.entry.text)
-        && (m.params.entry.url || "").endsWith("/edit");
+        && /\/(edit|new)$/.test(m.params.entry.url || "");
       if (expected) expect400 = false;
       else errors.push("log: " + m.params.entry.text + " " + (m.params.entry.url || ""));
     }
@@ -221,6 +221,20 @@ async function run(p) {
   check(await has(`document.querySelector('.field .risk-hint').textContent`, "= "), "a percent is said in money under the field");
   await p.evaluate(`var r=document.querySelector('[name=risk]'); r.value=${JSON.stringify(balance * 0.02 + "$")}; r.dispatchEvent(new Event('input',{bubbles:true}))`);
   check(await has(`document.querySelector('.field .risk-hint').textContent`, "= 2% of"), "money is said in percent under the field");
+  const hint = text => p.evaluate(`(() => { const r = document.querySelector('[name=risk]'), was = r.value;
+    r.value = ${JSON.stringify(text)}; r.dispatchEvent(new Event('input'));
+    const said = document.querySelector('.field .risk-hint').textContent;
+    r.value = was; r.dispatchEvent(new Event('input')); return said; })()`);
+  check((await hint("150")).startsWith("above 100%"), "a bare 150 is asked for its sign");
+  check((await hint("10,000$")).includes("separator"), "10,000$ is not taken for 10 or for 10000");
+  check((await hint("1,125")).startsWith("= "), "a percent with three decimals is read");
+  check(await p.evaluate(`(() => { const sel = document.querySelector('[name=account]'), was = sel.value;
+    const other = [...sel.options].map(o => o.value).find(v => v !== was);
+    const note = document.createElement('div'); note.className = 'limit-note over';
+    note.dataset.account = other; note.hidden = true; document.body.appendChild(note);
+    const pick = v => { sel.value = v; sel.dispatchEvent(new Event('change', {bubbles: true})); return note.hidden; };
+    const seen = !pick(other) && pick(was) && getComputedStyle(note).color !== getComputedStyle(document.body).color;
+    note.remove(); return seen; })()`), "the note of a reached limit follows the account and is coloured");
   check(await has(`document.querySelector('.checklist:not([hidden]) .risk-now').textContent`, "2%"), "the frame reads the percent of the money");
   check(await p.evaluate(`document.querySelector('.checklist:not([hidden]) [data-risk]').classList.contains('over')`), "money worth 2% over the cap of 1 turns red");
   await p.evaluate(`var r=document.querySelector('[name=risk]'); r.value='1'; r.dispatchEvent(new Event('input',{bubbles:true}))`);
@@ -319,7 +333,10 @@ async function run(p) {
   await p.goto(B + "/card/" + DAY + "/edit");       // the day the trade above closed
   check(await p.evaluate(`!!document.querySelector('select.pick[data-into=best]')`),
     "the card offers the day's trades to the best trade");
-  const label = await p.evaluate(`document.querySelector('select.pick option:nth-child(2)').value`);
+  // the losing EURUSD closed above and not the first of the list: after 17:30
+  // the last trades of the demo journal close on this day too, and a win of
+  // theirs can stand before it
+  const label = await p.evaluate(`[...document.querySelectorAll('select.pick option')].find(o => /^EURUSD.*lose/i.test(o.textContent)).value`);
   await p.evaluate(`var i=document.querySelector('.pick'); i.value=${JSON.stringify(label)}; i.dispatchEvent(new Event('change',{bubbles:true}))`);
   // the day may already have a card with words in it, so what is checked is
   // that the pick was inserted, not that it is the whole field
@@ -920,6 +937,113 @@ async function run(p) {
   await send("Runtime.evaluate", { expression: `document.querySelector('.pic form').requestSubmit()` });
   await loaded();
   rmSync(pictures, { recursive: true, force: true });
+
+  // ---- the weekly square of the Cards tab on a narrow window: every figure
+  // of it stands inside the square
+  await p.goto(B + "/cards");
+  const thisWeek = await p.evaluate(`document.querySelector('header a[href^="/week/"]').getAttribute('href')`);
+  await p.goto(B + thisWeek);
+  // a week that has its card opens to be read: the form is under Edit
+  if (!(await p.evaluate(`!!document.querySelector('[name=grade]')`)))
+    await p.goto(B + thisWeek + "/edit");
+  await p.evaluate(`document.querySelector('[name=grade]').value = 'B';
+    document.querySelector('[name=lesson]').value = 'wait for the retest'`);
+  await p.submit('form[action^="/week/"]');
+  await send("Emulation.setDeviceMetricsOverride", { width: 780, height: 900, deviceScaleFactor: 1, mobile: false });
+  await p.goto(B + "/cards");
+  check(await p.evaluate(`(() => {
+    const cells = [...document.querySelectorAll('a.cal-week:not(.unwritten)')];
+    return cells.length > 0 && cells.every(c => [...c.querySelectorAll('.cal-top *')].every(k => {
+      const r = k.getBoundingClientRect();
+      return !r.width || (r.right <= c.getBoundingClientRect().right - 1
+        && (getComputedStyle(k).overflowX !== 'hidden' || k.scrollWidth <= k.clientWidth)); }));
+  })()`), "a written week of the Cards tab shows its figures whole at 780 wide");
+  await send("Emulation.clearDeviceMetricsOverride");
+
+  // ---- Back after a refused save: the pair is still there and the prices are
+  // in sight. The browser gives a field back only if its autocomplete was on
+  // when the page was left, so the field is typed into the way a hand does it,
+  // once left for another field and once sent with Enter from inside it
+  const typed = async (name, text) => {
+    await p.evaluate(`document.querySelector('[name=${name}]').focus()`);
+    await send("Input.insertText", { text });
+  };
+  const refused = async (how) => {
+    expect400 = true;
+    events.length = 0;
+    if (how === "enter") {
+      for (const type of ["keyDown", "keyUp"])
+        await send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter",
+          windowsVirtualKeyCode: 13, ...(type === "keyDown" ? { text: "\r" } : {}) });
+    } else await send("Runtime.evaluate", { expression: `document.querySelector('form:not(.lite-switch)').requestSubmit()` });
+    await loaded();
+    check(await p.evaluate(`!!document.querySelector('.notice')`)
+          && (await p.evaluate(`document.body.innerText`)).toLowerCase().includes("not saved"),
+      "the save is refused (" + how + ")");
+  };
+  const goBack = async () => {
+    await send("Runtime.evaluate", { expression: `history.back()` });
+    // a page given back from memory fires no load event, so the page itself is asked
+    for (let i = 0; i < 100; i++) {
+      await sleep(100);
+      const r = await send("Runtime.evaluate", { expression:
+        `document.readyState === 'complete' && !!document.querySelector('[name=pair]')`, returnByValue: true });
+      if (r.result?.result?.value) break;
+    }
+    await sleep(300);
+  };
+  await send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  for (const how of ["button", "enter"]) {
+    await p.goto(B + "/new");
+    await p.evaluate(`document.querySelector('[name=idea_text_1]').value = 'refused once';
+      document.querySelector('details.prices').open = true`);
+    await typed("entry_price", "1.1000");
+    await typed("stop_price", "1.2000");
+    await p.evaluate(`document.querySelector('details.prices').open = false`);
+    await typed("pair", "GBPUSD");
+    if (how === "button") await p.evaluate(`document.querySelector('[name=idea_text_1]').focus()`);
+    // with the pair list open Enter only picks from it: Escape shuts it first
+    else for (const type of ["keyDown", "keyUp"])
+      await send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await refused(how);
+    await goBack();
+    check(await p.evaluate(`document.querySelector('[name=pair]').value`) === "GBPUSD",
+      "Back gives the pair of the trade back (" + how + ")");
+    check(await p.evaluate(`document.querySelector('[name=stop_price]').value === '1.2000'
+        && document.querySelector('details.prices').open`),
+      "Back opens the Prices fold that holds the refused stop (" + how + ")");
+  }
+  // what the form draws for the account follows the one Back puts back, not
+  // the first of the list the page was drawn with
+  await p.goto(B + "/new");
+  const other = await p.evaluate(`(() => { const s = document.querySelector('[name=account]');
+    const v = [...s.options].find(o => o.value !== s.value).value;
+    s.value = v; s.dispatchEvent(new Event('change', {bubbles: true}));
+    document.querySelector('details.prices').open = true; return v; })()`);
+  await typed("pair", "GBPUSD");
+  await typed("risk", "2");
+  await typed("entry_price", "1.1000");
+  await typed("stop_price", "1.2000");
+  const underRisk = `document.querySelector('[name=risk]').closest('.field').querySelector('.risk-hint').textContent`;
+  const saidRisk = await p.evaluate(underRisk);
+  await refused("button");
+  await goBack();
+  check(await p.evaluate(`document.querySelector('[name=account]').value`) === other,
+    "Back gives the account back");
+  check(saidRisk !== "" && await p.evaluate(underRisk) === saidRisk, "the risk hint is of that account: " + saidRisk);
+  check(await p.evaluate(`[...document.querySelectorAll('.dup-row')].every(r =>
+      r.hidden === (r.dataset.account === ${JSON.stringify(other)}))
+      && [...document.querySelectorAll('.limit-note')].every(n =>
+      n.hidden === (n.dataset.account !== ${JSON.stringify(other)}))`),
+    "its copies and its limits too");
+  await p.goto(B + "/plan/new");
+  await typed("pair", "AUDNZD");
+  await p.evaluate(`document.querySelector('[name=from]').value = '2026-03-10';
+    document.querySelector('[name=until]').value = '2026-03-09'`);
+  await refused("button");
+  await goBack();
+  check(await p.evaluate(`document.querySelector('[name=pair]').value`) === "AUDNZD",
+    "Back gives the pair of a plan back");
 }
 
 let failed = false;

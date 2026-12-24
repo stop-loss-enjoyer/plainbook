@@ -2,7 +2,7 @@
 
 This project is meant to be kept by a coding agent. Not tolerated by one, but
 built for it: no dependencies to resolve, no build step to wait for, a test
-suite that finishes in about half a minute, and every rule that matters written
+suite that finishes in under a minute, and every rule that matters written
 down here instead of living in someone's head.
 
 Read this before you touch anything. It is short on purpose.
@@ -44,7 +44,7 @@ records.
 ## 2. Running it
 
 ```bash
-python3 -m unittest discover -s tests    # the whole suite, about half a minute
+python3 -m unittest discover -s tests    # the whole suite, under a minute
 python3 tools/check_public.py            # nothing private in the tree
 python3 tools/check_journal.py [root]    # does every record read
 python3 -m plainbook.server              # http://localhost:8778
@@ -103,7 +103,8 @@ PLAINBOOK_ROOT=/tmp/pb-test PLAINBOOK_PORT=8899 python3 -m plainbook.server
 | `docs/` | the screenshots of README.md, taken on the demo journal |
 | `desktop/` | the autostart of each system (the user unit for Linux, the LaunchAgent for macOS, the script that makes the startup shortcut and ties `.plainbook` files on Windows), the file type of a backup for Linux, the window toggle and the bar widget for Omarchy; see its README |
 | `.githooks/pre-push` | runs `check_public.py` before a push, on the commits the remote it goes to does not hold yet; turned on once with `git config core.hooksPath .githooks` |
-| `.github/workflows/tests.yml` | the suite and the guard on every push, on Python 3.10 and 3.14, three systems |
+| `.github/workflows/tests.yml` | the suite and the guard on every push, on Python 3.10, 3.14 and 3.15, three systems |
+| `.github/dependabot.yml` | asks GitHub once a month for newer versions of the pinned actions, in one pull request |
 | `MANIFEST.in` | what the source download on PyPI carries beyond the package: the tests and `tools/`, which the tests import and run |
 | `pyproject.toml` | the package on PyPI, `plainbook-journal`: the `plainbook` command of a pipx install; nothing in it is needed to run from source |
 | `.github/workflows/release.yml` | builds and attests one file per system from a published release, in a matrix that can only read; one `upload` job attaches the files once all are built |
@@ -280,6 +281,17 @@ data. Each one is followed by what it prevents.
     next to `journal/` that holds records is the one thing that would. The
     Backup card is shown in both editions. *Prevents:* a restore of the wrong
     file destroying the only copy of the owner's trades.
+17. **Every write of a record goes through `_WRITES`.** The server answers each
+    request on a thread of its own, and a save reads a record, changes it and
+    writes it whole. A route that writes is called through
+    `Handler._one_at_a_time`, never from `do_GET`, and nothing under the lock
+    takes it again; the order is `_WRITES`, then `backup._LOCK`. A body is
+    received before the lock and the answer sent after it. A new form that
+    adds a record draws a token and calls `_remember` with where it led and
+    with what it wrote: the folder of a new record, the file of a record it
+    added to. A picture pasted into a draft is no record and stays outside.
+    *Prevents:* two saves at once leaving one of them on the disk while both
+    pages say it was saved, and a double click opening the trade twice.
 
 ## 5. Recipes
 
@@ -408,9 +420,12 @@ In this order, every time:
   that version on PyPI within minutes, and PyPI never takes a version twice:
   a fix after the release is the next version, not the same one again.
   So the release commit is pushed first and the tag waits until
-  `tests.yml` is green on all six of its runs: a test that fails only on
+  `tests.yml` is green on all nine of its runs: a test that fails only on
   Windows or macOS, found after the tag, leaves a version on PyPI with no
-  files for those systems, which is what happened to 1.12.0.
+  files for those systems, which is what happened to 1.12.0. The builds of the
+  files are tried before the tag too, since PyPI does not wait for them: run
+  `release.yml` by hand with the branch as `tag` and `attach` off, which builds
+  and starts every file, signs nothing and touches no release.
 - **The page of a release on GitHub is written for the people who update**,
   short and in one shape, titled `vX.Y.Z`: a sentence on what the version
   gives them; one picture or animation of the main change, cropped to it,

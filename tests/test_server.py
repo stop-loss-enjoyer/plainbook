@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from plainbook import stats, store
-from plainbook.model import Account, IdeaBlock, Playbook, Setup, Rule, Trade, Week
+from plainbook.model import Account, Card, IdeaBlock, Playbook, Setup, Rule, Trade, Week
 
 # a one-pixel PNG, enough to exercise the whole screenshot path
 PNG = bytes.fromhex(
@@ -978,23 +978,23 @@ class ServerCase(unittest.TestCase):
         """Styles, timeframes and execution formats belong to the owner."""
         _, html = self.get("/new")
         self.assertIn(">swing<", html)                      # the defaults are there
-        self.assertIn("Market Entry", html)
+        self.assertIn('name="execution" value="market"', html)
 
-        self.post("/list/new", {"kind": "styles", "word": "scalp"})
+        self.post("/list/new", {"kind": "styles", "word": "position"})
         self.post("/list/new", {"kind": "timeframes", "word": "M5"})
         self.post("/list/new", {"kind": "execution", "word": "OB retest"})
         _, html = self.get("/new")
         field = re.search(r'<select name="style">(.*?)</select>', html, re.S).group(1)
-        self.assertIn("scalp", field)
+        self.assertIn("position", field)
         tf = re.search(r'<select name="entry_tf">(.*?)</select>', html, re.S).group(1)
         self.assertEqual(tf.index("M5") > tf.index("D1"), True)   # added at the end
         self.assertIn("OB retest", html)
-        self.assertEqual(store.all_words(self.root, "styles")[-1], "scalp")
+        self.assertEqual(store.all_words(self.root, "styles")[-1], "position")
 
         # the same word twice is refused, and the list is left as it was
-        _, where = self.post("/list/new", {"kind": "styles", "word": "SCALP"})
+        _, where = self.post("/list/new", {"kind": "styles", "word": "POSITION"})
         self.assertIn("already in the list", urllib.parse.unquote(where))
-        self.assertEqual(store.all_words(self.root, "styles").count("scalp"), 1)
+        self.assertEqual(store.all_words(self.root, "styles").count("position"), 1)
 
         self.post("/list/delete", {"kind": "timeframes", "word": "M15"})
         tf = re.search(r'<select name="entry_tf">(.*?)</select>',
@@ -2668,8 +2668,8 @@ class ServerCase(unittest.TestCase):
         _, html = self.get("/cards?quarter=2026-Q3")
         self.assertIn('<span class="cal-head">Sat</span>', html)
         self.assertRegex(html, r'<a class="cal-day[^"]* missing" href="/card/2026-08-22">')
-        self.post("/card/save", {"date": "1026-10-30", "previous": "1026-10-30",
-                                 "grade": "C"})
+        # the form refuses such a year now, a file may still hold it
+        store.save_card(self.root, Card(day=datetime(1026, 10, 30), grade="C"))
         self.addCleanup(self.post, "/card/1026-10-30/delete", {})
         _, html = self.get("/cards")
         self.assertIn('dated outside the calendar: <a href="/card/1026-10-30">30.10.1026</a>',
@@ -5017,15 +5017,18 @@ class LaunchCase(unittest.TestCase):
         finally:
             del sys.frozen
 
+    def another_journal(self):
+        """A second start finds a Plainbook on its port."""
+        server = self.S.Server(("127.0.0.1", 0), self.S.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
     def test_background_opens_no_browser(self):
         import contextlib
-        import socket
-        taken = socket.socket()
-        taken.bind(("127.0.0.1", 0))
-        taken.listen(1)
+        taken = self.another_journal()
         opened = []
         old = self.S.PORT, self.S.open_journal, self.S.detach
-        self.S.PORT = taken.getsockname()[1]
+        self.S.PORT = taken.server_address[1]
         self.S.open_journal = opened.append
         self.S.detach = lambda: False
         os.environ["PLAINBOOK_OPEN"] = "1"
@@ -5038,15 +5041,13 @@ class LaunchCase(unittest.TestCase):
         finally:
             self.S.PORT, self.S.open_journal, self.S.detach = old
             os.environ.pop("PLAINBOOK_OPEN", None)
-            taken.close()
+            taken.shutdown()
+            taken.server_close()
 
     def test_a_second_start_on_a_taken_port_says_so_and_returns(self):
         import contextlib
-        import socket
-        taken = socket.socket()
-        taken.bind(("127.0.0.1", 0))
-        taken.listen(1)
-        port = taken.getsockname()[1]
+        taken = self.another_journal()
+        port = taken.server_address[1]
         out = io.StringIO()
         os.environ["PLAINBOOK_OPEN"] = "0"
         old_port = self.S.PORT
@@ -5057,7 +5058,8 @@ class LaunchCase(unittest.TestCase):
         finally:
             self.S.PORT = old_port
             os.environ.pop("PLAINBOOK_OPEN", None)
-            taken.close()
+            taken.shutdown()
+            taken.server_close()
         self.assertIn("already running", out.getvalue())
         self.assertIn(str(port), out.getvalue())
         # the start laid the journal folders out before finding the port taken

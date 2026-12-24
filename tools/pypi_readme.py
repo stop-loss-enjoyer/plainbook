@@ -13,7 +13,8 @@ The README is the description of the package on PyPI, and there a link like
 docs/journal.png leads nowhere. The publish workflow runs this on its own
 checkout just before it builds the package; the README of the repository is
 never rewritten. Pictures go to raw.githubusercontent.com, documents and
-anchors to the page of the file on GitHub. The code blocks are left alone,
+anchors to the page of the file on GitHub. A video uploaded to GitHub is taken
+out, its address leads nowhere outside the repository page. The code blocks are left alone,
 since a link inside one is an example of a file, not a link.
 """
 import os
@@ -48,6 +49,11 @@ def rewrite(text, tag):
         if line.lstrip().startswith("```"):
             fenced = not fenced
         elif not fenced:
+            # a video dropped into the README on GitHub: the repository page
+            # plays it, the address itself answers 404 to anyone else. Blanked
+            # and not dropped, main() counts the changes line by line
+            if line.startswith("https://github.com/user-attachments/"):
+                line = ""
             line = LINK.sub(lambda m: m.group(1) + absolute(m.group(2), tag), line)
         out.append(line)
     return "\n".join(out)

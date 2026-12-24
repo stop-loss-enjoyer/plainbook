@@ -8,8 +8,9 @@ steps.
 ## What is needed
 
 - **Python 3.10+**, the standard library only. No pip packages to install.
-  - Linux/macOS: `python3 --version`. On macOS without Python, offer
-    `xcode-select --install` or Homebrew.
+  - Linux/macOS: `python3 --version`. On macOS, the Python that
+    `xcode-select --install` brings is 3.9, older than what is needed: offer
+    Homebrew (`brew install python`) or the installer from python.org.
   - Windows: `py --version`. If missing, the installer from python.org, ticking
     "Add python.exe to PATH".
 - **A browser**, any of them. A Chromium-based one (Chrome, Chromium, Edge,
@@ -237,6 +238,29 @@ browser, and on Windows leaves no console window either.
 Pasting a screenshot is the one place where browser script does the work, so
 it is where a break usually shows. Check it by hand, because the tests go
 around the browser on that path.
+
+## Updating
+
+Make a backup first (Accounts tab, Backup).
+
+- **pipx**: `pipx upgrade plainbook-journal`.
+- **The ready-made file**: download the new one and delete the old. The records
+  stay where they are. An autostart entry, or the tie of backup files to the
+  program, names the file by its path: point it at the new file.
+- **A git clone**: `git pull`.
+- **A zip**: stop the journal and unzip the new source beside the old one. It
+  comes with an empty `journal` folder: put yours in its place, and move
+  `.trash` across if there is one. Then give the new folder the name and the
+  place of the old one (move the old one aside first), so that the autostart
+  finds it. Records kept elsewhere through `PLAINBOOK_ROOT` stay where they are.
+
+Restart the journal afterwards.
+
+The scripts of `tools/` come with the source only and need Python. With pipx
+or the file, download the source of the same version and give the scripts the
+records folder, `~/Plainbook` unless another one was set: `--root` for
+`import_csv.py`, the first argument for `check_journal.py` and
+`attach_playbook.py`.
 
 ## Moving old trades in
 

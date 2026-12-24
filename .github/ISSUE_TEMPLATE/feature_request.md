@@ -1,7 +1,7 @@
 ---
 name: Idea
 about: Something the journal could do
-labels: idea
+labels: enhancement
 ---
 
 **What you are trying to do**
@@ -9,6 +9,6 @@ labels: idea
 
 **How you imagine it working**
 
-**Have you read "What it is not" in the README?**
+**Have you read "Things that will be declined" in CONTRIBUTING.md?**
 <!-- Broker imports, cloud sync, accounts, a front-end framework and any new
      dependency are out of scope on purpose. Everything else is open. -->

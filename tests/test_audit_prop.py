@@ -110,6 +110,31 @@ class BaseCase(unittest.TestCase):
         j = self.journal(trades=[])
         self.assertEqual(j.base("prop"), 150000)
 
+    def test_a_deposit_later_in_the_day_of_the_first_trade_is_the_high(self):
+        """The close sorted before the deposit of its own day, and the high
+        was short of the base by the loss: 86 000 for 90 000."""
+        day = datetime(2026, 8, 3)
+        for hour, pnl, timed, left in ((9, -4000, False, 6000), (18, -500, True, 9500)):
+            for mode in ("trailing", "trailing to start"):
+                with self.subTest(pnl=pnl, mode=mode):
+                    t = trade(1, pnl=pnl, opened=day.replace(hour=10 if timed else 0),
+                              closed=day.replace(hour=12 if timed else 0))
+                    t.opened_time = t.closed_time = timed
+                    money = deposit(1, 100000, day.replace(hour=hour))
+                    money.day_time = True
+                    p = self.journal(mode, [money], [t]).prop("prop", NOW)
+                    self.assertEqual((p.high, p.floor, p.floor_left),
+                                     (100000, 90000, left))
+
+    def test_money_that_is_not_in_the_base_still_moves_a_trailing_high(self):
+        # a payout before the first trade and a deposit after it, as they were
+        first = datetime(2026, 8, 3, 10, 0)
+        out = Adjustment(id="2026-01-01-03-withdrawal", account="prop",
+                         kind="withdrawal", amount=-1000, day=datetime(2026, 8, 2))
+        p = self.journal("trailing", [deposit(1, 100000, datetime(2026, 8, 1)), out,
+                                      deposit(2, 50000, datetime(2026, 8, 10))]).prop("prop", NOW)
+        self.assertEqual((p.high, p.floor), (148000, 138000))
+
     def test_a_percent_daily_limit_is_of_the_base(self):
         j = self.journal(daily_loss_percent=5)
         self.assertEqual(j.daily_limit("prop"), 5000)
@@ -178,6 +203,41 @@ class WordsCase(unittest.TestCase):
         self.assertEqual(cls, " over")
         self.assertIn("daily loss limit reached at the stops: ", html)
         self.assertNotIn("every rule met", html)
+
+    def test_a_max_loss_reached_at_the_stops_only_says_so(self):
+        """The form of a new trade puts "a limit is reached" over this line,
+        and the line itself said the balance stands above the floor."""
+        lose = trade(3, pnl=-900, result="Lose")
+        rules = {"daily_loss_limit": None, "max_loss": 1000, "max_loss_mode": "static"}
+        for trades, said, cls in (((lose,), "", " warn"),
+                                  ((lose, trade(1, risk=5.0)), "max loss reached at the stops: ", " over"),
+                                  ((lose, trade(2, pnl=-100, result="Lose")), "max loss reached: ", " over")):
+            with self.subTest(said=said):
+                got, html = self.line(*trades, **rules)
+                self.assertEqual(got, cls)
+                self.assertIn(said + "floor ", html)
+                self.assertEqual("max loss reached" in html, bool(said))
+
+    def test_rules_with_nothing_to_measure_from_say_so(self):
+        """A deposit dated after the first trade is no base: the percent limit
+        went without a word and the floor stood at 0."""
+        t = trade(1, pnl=1000, result="Win")
+        money = deposit(1, 100000, NOW + timedelta(days=1))
+        for mode, floor in (("static", False), ("trailing to start", False),
+                            ("trailing", True)):
+            with self.subTest(mode=mode):
+                a = Account(id="prop", kind="prop", start_balance=0, max_loss=10000,
+                            max_loss_mode=mode, daily_loss_percent=5, profit_target=500)
+                cls, html = self.S.daily_limit_state(Journal({"prop": a}, [t], [money]), a, NOW)
+                self.assertIn("nothing to measure the rules from", html)
+                self.assertEqual(cls, " warn")
+                self.assertEqual(">floor " in html, floor)
+                self.assertNotIn("every rule met", html)
+        # funded in time, the line is gone
+        money.day = NOW - timedelta(days=1)
+        _, html = self.S.daily_limit_state(Journal({"prop": a}, [t], [money]), a, NOW)
+        self.assertNotIn("nothing to measure", html)
+        self.assertIn("limit 5 000 $ (5%)", html)
 
     def test_a_closed_loss_at_the_limit_says_reached(self):
         _, html = self.line(trade(1, pnl=-500))
@@ -389,6 +449,17 @@ class RiskCase(unittest.TestCase):
         self.assertEqual(self.S.risk_text(0.02537), "0.02537%")
         self.assertEqual(self.S.risk_text(0.00001), "0.00001%")
         self.assertIn("function money_percent", self.S.RISK_HINT_SCRIPT)
+
+    def test_a_risk_that_is_no_amount_is_refused(self):
+        """400 digits were saved as Infinity, and the trade never read again."""
+        for text in ("9" * 400, "9" * 30 + "$", "1" + "0" * 18 + "%", "1" + "0" * 18):
+            with self.subTest(text=text[:20]), self.assertRaises(RecordError):
+                self.S.parse_risk(text, 10000)
+        # a sum in reach on a balance of cents is out of reach as a percent
+        with self.assertRaises(RecordError):
+            self.S.parse_risk("900000000000000$", 0.01)
+        self.assertEqual(self.S.parse_risk("1.5", 10000), 1.5)
+        self.assertEqual(self.S.parse_risk("150$", 10000), 1.5)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,15 @@ class PypiReadmeCase(unittest.TestCase):
                 "```\n![](shots/exit-01.png)\n```\n")
         self.assertEqual(self.rewrite(text), text)
 
+    def test_an_uploaded_video_leaves_no_dead_link(self):
+        # the address GitHub plays as a video answers 404 on its own, and
+        # pypi.org would show it as a plain link to that
+        video = "https://github.com/user-attachments/assets/1741872f-fbd9"
+        self.assertEqual(self.rewrite(f"above\n\n{video}\n\nbelow"),
+                         "above\n\n\n\nbelow")
+        self.assertEqual(self.rewrite(f"```\n{video}\n```"),
+                         f"```\n{video}\n```")
+
     def test_the_readme_has_no_relative_link_left(self):
         with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
             done = self.rewrite(f.read())

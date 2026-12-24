@@ -8,7 +8,9 @@
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/plainbook.plist
 
   Put the real paths in first: NAME is the user (`whoami`), the Python is the
-  one `which python3` names. Stopping and taking it out again:
+  one `which python3` names once a Python 3.10 or newer is installed,
+  /opt/homebrew/bin/python3 or /usr/local/bin/python3 (/usr/bin/python3 is
+  Apple's 3.9). Stopping and taking it out again:
 
     launchctl bootout gui/$(id -u)/plainbook
     rm ~/Library/LaunchAgents/plainbook.plist

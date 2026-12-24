@@ -1,0 +1,13 @@
+# The workflows pin every action to a commit, and Dependabot alerts say nothing
+# about an action pinned that way: a fix in one would pass unnoticed. This asks
+# for the newer versions once a month, all of them in one pull request. Only the
+# actions: the project has no dependencies of its own.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

@@ -16,6 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -309,7 +310,7 @@ class FixesCase(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn('onclick="history.back(); return false"', page)
         self.assertIn('<a href="/">Back to journal</a>', page)
-        self.assertIn("paste them again", page)
+        self.assertIn("paste it again", page)
         code, page = self.answer("/plan/new", {"token": "x", "from": "2026-13-45"})
         self.assertEqual(code, 400)
         self.assertNotIn("paste them again", page)
@@ -381,6 +382,38 @@ class FixesCase(unittest.TestCase):
         self.assertIsNone(after.deviations)
         under = self.S.trades_under(self.S.journal(True), "mgmt", "1.0")
         self.assertEqual([x.id for x in under], [t.id])
+
+    def test_a_correction_of_today_leaves_the_trades_of_today_their_r(self):
+        """A correction with no hour counted from the start of its day, so a
+        trade closed at -1 R that morning read -0.90 after it."""
+        store.save_account(self.root, Account(id="fresh", start_balance=5000))
+        noon = datetime(2026, 9, 16, 12, 0, 30)
+        with mock.patch.object(self.S.Journal, "now", return_value=noon):
+            t = self.trade("2026-09-16-01-eurusd", account="fresh", result="Lose",
+                           opened=noon.replace(hour=11, minute=50, second=0), pnl=-50.0,
+                           closed=noon.replace(hour=11, minute=55, second=0), closed_time=True)
+            before = self.S.journal(True).computed[t.id]
+            self.assertAlmostEqual(before.r, -1.0)
+            self.post("/money/correct", {"account": "fresh", "balance": "5500",
+                                         "day": "2026-09-16"})
+            j = self.S.journal(True)
+            self.assertEqual(j.computed[t.id], before)
+            self.assertEqual(j.balance("fresh"), 5500)
+            [c] = [c for c in j.adjustments if c.account == "fresh"]
+            self.assertEqual((c.day, c.day_time), (datetime(2026, 9, 16, 12, 0), True))
+
+    def test_a_correction_on_a_day_without_a_trade_stays_a_date(self):
+        """An account at 0 funded by a correction: the trade of that morning
+        written in afterwards finds the balance."""
+        store.save_account(self.root, Account(id="late", start_balance=0))
+        with mock.patch.object(self.S.Journal, "now",
+                               return_value=datetime(2026, 9, 16, 12, 0)):
+            self.post("/money/correct", {"account": "late", "balance": "1000",
+                                         "day": "2026-09-16"})
+            t = self.trade("2026-09-16-02-eurusd", account="late",
+                           opened=datetime(2026, 9, 16, 9, 0))
+            j = self.S.journal(True)
+            self.assertEqual(j.computed[t.id].balance_at_entry, 1000)
 
 
 if __name__ == "__main__":

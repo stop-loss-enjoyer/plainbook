@@ -151,6 +151,7 @@ class AuditDepsCase(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(os.path.join(folder, store.SHOTS))),
                          ["review-02.png"])
         # an entry taken out whole
+        fields = form_fields(self.get(path), path)
         fields["review"] = [""]
         fields["have_review"] = []
         self.post(path, fields)

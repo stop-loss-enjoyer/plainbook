@@ -327,9 +327,18 @@ def _put(sections, name, text):
     sections[name] = (sections[name] + "\n\n" + text).strip() if sections.get(name) else text
 
 
+def _own_links(body):
+    """The links to the record's own pictures in the one spelling the code
+    looks for, `shots/name`. Windows wrote a backslash before 1.7 and a hand
+    may write `./shots/`: no file is found under either, and a save used to
+    drop the picture such a link names."""
+    return re.sub(r"!\[\]\((?:\.[/\\]+)?shots[/\\]+([^)]+)\)", r"![](shots/\1)", body)
+
+
 def _cut(body, known):
     """Body -> (the text above the first heading, {heading: the text under
     it}), cut only at the `## ` lines named in `known`."""
+    body = _own_links(body)
     sections, name, buf, preamble = {}, None, [], ""
     for line in body.split("\n"):
         if _is_heading(line, known):
@@ -597,7 +606,7 @@ def text_to_note(text):
         takeaway=" ".join(_text(head.get("takeaway")).split()),
         pinned=_text(head.get("pinned")).strip().lower() in ("yes", "true", "1"),
         outdated=_date(_text(head.get("outdated")))[0],
-        blocks=_parse_idea(body),
+        blocks=_parse_idea(_own_links(body)),
         trades=[t for t in trades if t],
         extra={k: v for k, v in head.items() if k not in known},
     )
@@ -723,6 +732,7 @@ def playbook_to_text(p):
 
 def text_to_playbook(text):
     head, body = mdfile.parse(text)
+    body = _own_links(body)
     known = {key for _, key in PLAYBOOK_KEYS}
     since, _ = _date(head.get("since"))
     block = _number(head.get("block"))
@@ -1823,6 +1833,28 @@ def trash_card_picture(root, name):
     return target
 
 
+def trash_shot(root, record_id, path):
+    """A copy of a screenshot in the trash before its record lets it go. Named
+    as a card picture is, so the Trash tab, which restores records, does not
+    list it: it is put back by hand. A file that cannot be copied is moved,
+    and one that cannot be moved either is let go as it always was: the save
+    is half done by now, and must not stop over a file it is dropping."""
+    stem, ext = os.path.splitext(os.path.basename(path))
+    if ext.lower() in ("", ".md"):
+        ext += ".file"          # under its own name the trash reads it as a record
+    # the prefix and the stamp must still fit in the longest name a disk takes
+    target = _trash_target(root, f"screenshot-{record_id[:80]}-{stem[:40]}", ext[:20])
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy2(path, target)
+    except OSError:
+        try:
+            os.replace(path, target)
+        except OSError:
+            return None
+    return target
+
+
 def new_adjustment_id(root, day, kind, account):
     """An adjustment id: YYYY-MM-DD-kind-account, with a counter when taken.
 
@@ -1976,21 +2008,26 @@ def all_words(root, kind):
     return [str(w) for w in _list(head.get(kind))]
 
 
+def words_written(root, kind):
+    """Whether the owner's file holds that list, so it is theirs to the word."""
+    return kind in _owner_head(vocabulary_file(root))
+
+
 def save_words(root, kind, words):
-    """Writes one list back, keeping the other two as they are."""
+    """Writes one list back, keeping the other two as they are: one never
+    written stays unwritten, since written it would be taken for the owner's
+    word on what the form offers."""
     if kind not in VOCABULARY:
         raise KeyError(kind)
     _writable(vocabulary_file(root))
-    lists = {k: all_words(root, k) for k in VOCABULARY}
     clean, seen = [], set()
     for word in words:
         word = str(word).strip()
         if word and word.lower() not in seen:
             seen.add(word.lower())
             clean.append(word)
-    lists[kind] = clean
     head, body = _owner_file(vocabulary_file(root))
-    head.update(lists)
+    head[kind] = clean
     _write(vocabulary_file(root), mdfile.dump(
         head, body.strip() or "The lists the trade form offers. Edited in the interface."))
     return clean
@@ -2153,14 +2190,17 @@ def trashed(name):
     m = _TRASHED.match(name)
     if not m:
         return None
-    kind = m.group(1) or "trade"
+    kind, record_id = m.group(1) or "trade", m.group(2)
+    if kind in ("card", "week", "adjustment", "account") and not m.group(4):
+        # those are files: a folder is a trade whose own id starts that way
+        kind, record_id = "trade", f"{kind}-{record_id}"
     if (kind in ("trade", "plan", "playbook", "note")) == bool(m.group(4)):
         return None                      # a folder record with .md, or the reverse
     try:
         when = datetime.strptime(m.group(3), "%Y%m%d-%H%M%S")
     except ValueError:
         return None                      # digits that are no date: put in by hand
-    return kind, m.group(2), when
+    return kind, record_id, when
 
 
 def trash_list(root, base=None):
@@ -2172,7 +2212,13 @@ def trash_list(root, base=None):
     for name in os.listdir(base) if os.path.isdir(base) else []:
         found = trashed(name)
         if found:
-            items.append((name, *found))
+            kind, record_id, when = found
+            # a trade "plan-b" and a plan "b" go under one name: the file the
+            # folder holds tells them apart
+            if (kind in ("plan", "playbook", "note")
+                    and os.path.isfile(os.path.join(base, name, TRADE_FILE))):
+                kind, record_id = "trade", f"{kind}-{record_id}"
+            items.append((name, kind, record_id, when))
     # within one second, by name: os.listdir has an order of its own on every
     # file system, and the trash should read the same on all of them
     items.sort(key=lambda x: x[0])

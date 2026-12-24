@@ -24,8 +24,10 @@ Nothing is written until every row has been read and checked: a row that does
 not read is named with its number and the reason, and the run stops with the
 journal untouched. --dry-run does the same reading and prints the summary
 without writing. The run is safe to repeat: a row whose id (the --id column)
-is already in the journal is skipped, and without an id column a row is
-skipped when a trade with the same account, entry date, pair and PnL exists.
+is already in the journal is skipped, and without an id column as many rows
+are skipped as the journal holds trades with the same account, entry date, pair
+and PnL. A row equal to an earlier one in everything it gives is a repeat and is
+written once. The numbers of the skipped rows are printed.
 
 Pictures: --pictures names a column with file names, one or several separated
 by commas (Notion writes "name.png (https://...)", the address is dropped), and
@@ -42,7 +44,9 @@ two orders is refused. Dates with dots or dashes are never in doubt.
 Numbers: the PnL is read as digits without separators (1234.50, -300). A PnL
 with a comma in it is refused with its row number, because 1,234 is a thousand
 to one spreadsheet and a decimal to another; when the comma of the table is the
-decimal point (3,5 or 1.234,50), --decimal-comma says so.
+decimal point (3,5 or 1.234,50), --decimal-comma says so. A table like that
+groups thousands by a point, so under it 1.234 alone is refused with its row
+number: it could be either.
 
 The summary prints only figures: how many rows, how many written, per account
 the count and the sum of PnL, and the first and the last entry date. Nothing
@@ -54,6 +58,7 @@ import os
 import re
 import shutil
 import sys
+from collections import Counter
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -171,11 +176,18 @@ def parse_money(text, decimal_comma=None):
                        f"without separators, or give --decimal-comma when the "
                        f"comma is the decimal point")
     if decimal_comma and "," in clean:
-        if clean.count(",") > 1:
-            raise RowError(f"cannot read the number {text!r}")
+        # the points are thousands only where thousands stand: 1,234.50 of
+        # the other kind of table was read as 1.2345
+        if not re.fullmatch(r"[-+]?(\d{1,3}(\.\d{3})+,\d+|\d*,\d*)", clean):
+            raise RowError(f"cannot read the number {text!r} with the comma as "
+                           f"the decimal point")
         clean = clean.replace(".", "").replace(",", ".")
     elif decimal_comma:
-        pass                                          # 3.5: a point alone is a point
+        # 3.5: a point alone is a point, unless it stands where thousands do
+        if re.fullmatch(r"[-+]?[1-9]\d{0,2}(\.\d{3})+", clean):
+            raise RowError(f"the number {text!r} could be thousands or a "
+                           f"decimal; write it without the point, or with the "
+                           f"decimal comma")
     elif "," in clean and "." in clean:
         # the separator that comes last is the decimal, the other one groups
         if clean.rfind(",") > clean.rfind("."):
@@ -320,17 +332,48 @@ def build(row, args, accounts, n=None):
     return t, pictures, missing
 
 
-def already_there(existing, t):
-    if t.notion_id:
-        return t.notion_id in existing["ids"]
-    return (t.account, t.opened.date(), t.pair, t.pnl) in existing["keys"]
+def day_key(t):
+    return t.account, t.opened.date(), t.pair, t.pnl
 
 
-def remember(existing, t):
-    """Counts a trade as being in the journal, for the rows that follow it."""
-    if t.notion_id:
-        existing["ids"].add(t.notion_id)
-    existing["keys"].add((t.account, t.opened.date(), t.pair, t.pnl))
+def hour_key(t):
+    return day_key(t) + (t.opened, t.direction)
+
+
+def to_skip(rows, old):
+    """The numbers of the rows not to write: (those already in the journal,
+    those that repeat an earlier row of the table).
+
+    Inside the table only a row equal in everything it gives is a repeat: two
+    stops of one size on one pair and day are two trades. Without an id the
+    journal is asked by the account, day, pair and PnL, and as many rows are
+    skipped as it holds of them, so a trade added to the table later comes in.
+    The rows of the same hour and direction are matched first, or the new one
+    would be left out in place of the old."""
+    there, repeats, seen, without_id = [], [], set(), []
+    ids = {t.notion_id for t in old if t.notion_id}
+    held = {key: Counter(key(t) for t in old) for key in (hour_key, day_key)}
+
+    def take(n, t):
+        there.append(n)
+        for key, count in held.items():
+            if count[key(t)] > 0:
+                count[key(t)] -= 1
+
+    for n, t, pictures, lost in rows:
+        mark = t.notion_id or repr((t, pictures, lost))
+        if mark in seen:
+            repeats.append(n)
+        elif t.notion_id in ids:
+            take(n, t)
+        elif not t.notion_id:
+            without_id.append((n, t))
+        seen.add(mark)
+    for key, count in held.items():
+        for n, t in without_id:
+            if n not in there and count[key(t)] > 0 and held[day_key][day_key(t)] > 0:
+                take(n, t)
+    return sorted(there), sorted(repeats)
 
 
 def write(root, t, pictures):
@@ -398,20 +441,16 @@ def main(argv=None):
                          f"create it on the Accounts tab first")
 
     old = store.all_trades(root)
-    existing = {"ids": {t.notion_id for t in old if t.notion_id},
-                "keys": {(t.account, t.opened.date(), t.pair, t.pnl) for t in old}}
     rows.sort(key=lambda r: (r[1].opened, r[0]))
-    written, skipped, pictures_in, missing = 0, 0, 0, []
+    there, repeats = to_skip(rows, old)
+    written, pictures_in, missing = 0, 0, []
     per_account = {}
     dates = []
     for n, t, pictures, lost in rows:
-        if already_there(existing, t):
-            skipped += 1
+        if n in there or n in repeats:
             continue
         if not args.dry_run:
             write(root, t, pictures)
-        # a row repeated inside the table is the same trade once more
-        remember(existing, t)
         written += 1
         pictures_in += len(pictures)
         missing.extend(lost)
@@ -421,15 +460,25 @@ def main(argv=None):
 
     if not args.dry_run and written:
         styles = store.all_words(root, "styles")
-        new_styles = [t.style for _, t, _, _ in rows if t.style not in styles]
+        new_styles = {t.style for _, t, _, _ in rows} - set(styles)
         if new_styles:
-            store.save_words(root, "styles", styles + sorted(set(new_styles)))
+            if not store.words_written(root, "styles"):
+                # writing the list makes it the owner's word: what the trades
+                # of the journal carry goes in, or the form stops offering it
+                new_styles |= {t.style for t in store.all_trades(root, []) if t.style}
+            store.save_words(root, "styles", styles + sorted(new_styles - set(styles)))
         pairs = set(store.all_pairs(root)) | {t.pair for _, t, _, _ in rows
                                               if t.pair != PAIR_NOT_SET}
         store.save_pairs(root, pairs)
 
     verb = "would write" if args.dry_run else "written"
-    print(f"{len(rows)} rows read, {written} {verb}, {skipped} already in the journal")
+    print(f"{len(rows)} rows read, {written} {verb}, {len(there)} already in the "
+          f"journal, {len(repeats)} repeated in the table")
+    for what, numbers in (("already in the journal", there),
+                          ("repeated in the table", repeats)):
+        if numbers:
+            print(f"  {what}, not written: row{'' if len(numbers) == 1 else 's'} "
+                  f"{', '.join(map(str, numbers))}")
     for account, (count, total) in sorted(per_account.items()):
         figure = f"{total:+,.2f}".replace(",", " ")
         print(f"  {account}: {count} trades, PnL {figure}")

@@ -661,6 +661,8 @@ td .pair{{vertical-align:middle}}
 .charts{{display:grid;gap:4px 16px}}
 .charts>div{{min-width:0}}
 .charts h3{{margin-top:0}}
+.chart-narrow{{display:none}}
+@media (max-width:1000px){{.chart-wide{{display:none}}.chart-narrow{{display:block}}}}
 @media (max-width:900px){{.charts{{grid-template-columns:1fr !important}}}}
 .twin>.card{{margin-bottom:16px}}
 /* six figures in one row; on a narrower screen two rows of three, so the
@@ -742,6 +744,21 @@ a.cal-day:hover,a.cal-week:hover{{border-color:{DIM};color:{INK2}}}
 @container (min-height:61px){{.cal-text{{-webkit-line-clamp:3;line-clamp:3}}}}
 @container (min-height:91px){{.cal-text{{-webkit-line-clamp:5;line-clamp:5}}}}
 .missing .cal-text,.unwritten .cal-text{{color:{DIM}}}
+/* a narrow week cell cannot hold its number, its figures and its grade on
+   one line: the won and lost go under, and a cell too low for a second line
+   leaves them to the tip, as a cell too low for the lesson leaves that */
+@container (max-width:130px){{
+ .cal-week .cal-figs{{display:contents}}
+}}
+@container (max-width:130px) and (min-height:30px){{
+ .cal-week .cal-top{{flex-wrap:wrap;column-gap:4px;row-gap:0}}
+ .cal-week .breakdown{{order:1;flex-basis:100%}}
+}}
+@container (max-width:130px) and (max-height:29.9px){{
+ .cal-week .cal-top{{column-gap:4px}}
+ .cal-week .breakdown{{display:none}}
+}}
+@container (max-width:130px) and (max-height:62px){{.cal-week:not(.unwritten) .cal-text{{display:none}}}}
 table.shelf td.report .caption{{margin-right:8px}}
 table.shelf .btn.small{{margin-top:0}}
 table.shelf tr.quarter td:first-child{{font-weight:600}}
@@ -760,8 +777,8 @@ form.inline .quiet:hover{{color:{INK};text-decoration:underline;text-underline-o
 @media (max-width:1100px){{.days-row{{grid-template-columns:1fr !important}}}}
 svg.weekdays{{display:block;margin:4px 0 14px}}
 .rules-state .sub{{font-size:11px;color:{INK2}}}
-.rules-state.warn .sub{{color:{WARN}}}
-.rules-state.lose .sub{{color:{BAD}}}
+.rules-state .sub.rule-warn{{color:{WARN}}}
+.rules-state .sub.rule-over{{color:{BAD}}}
 .hour-unknown,.field label.hour-unknown{{display:flex;align-items:center;gap:5px;margin-top:4px;
  cursor:pointer;text-transform:none;letter-spacing:0;font-size:11px}}
 .hour-unknown input{{margin:0}}
@@ -1383,12 +1400,17 @@ def equity_svg(series, width=980, height=260, cid="equity", sign="$",
     # the grid stays in the back, on round numbers
     step = nice_step(y1 - y0)
     v = math.ceil(y0 / step) * step
+    said = None
     while v <= y1:
         y = Y(v)
         parts.append(f'<line x1="{pad[0]}" y1="{y:.1f}" x2="{width-pad[3]}" '
                      f'y2="{y:.1f}" stroke="{GRID}" stroke-width="1"/>')
-        parts.append(f'<text x="{pad[0]-6}" y="{y+3:.1f}" fill="{DIM}" '
-                     f'font-size="10" text-anchor="end">{money(v)}</text>')
+        # money is printed in whole units, so a step under one names two lines
+        # with the same figure: the second goes without
+        if money(v) != said:
+            said = money(v)
+            parts.append(f'<text x="{pad[0]-6}" y="{y+3:.1f}" fill="{DIM}" '
+                         f'font-size="10" text-anchor="end">{said}</text>')
         v += step
     if axis == "trade":
         step = count_step(x1 - x0)
@@ -1644,6 +1666,18 @@ def r_label(v, step):
     return f"{v:+.{decimals}f}" if abs(v) > 1e-9 else "0"
 
 
+def r_step(lo, hi, room):
+    """Every how many R an axis of `room` pixels writes its figures: each one
+    while they fit, then every 2nd, 5th, 10th, so that zero stays."""
+    # the widest figure in the small mono of the axis, and a gap after it
+    need = len(f"{int(max(abs(lo), abs(hi))):+d}") * 6 + 4
+    for tens in (10 ** n for n in range(12)):
+        for step in (tens, 2 * tens, 5 * tens):
+            if step * room / (hi - lo) >= need:
+                return step
+    return step
+
+
 HOVER = """
 function hover_chart(cid){
   const svg = document.getElementById(cid);
@@ -1751,7 +1785,8 @@ def r_line_svg(dots, loss_tops, win_tops, width=560):
     height = base + 22
     out = [f'<svg class="rline" viewBox="0 0 {width} {height:.0f}" width="100%" '
            f'role="img" aria-label="R distribution">']
-    for v in range(math.ceil(lo), math.floor(hi) + 1):
+    every = r_step(lo, hi, width - 2 * pad)
+    for v in range(math.ceil(lo / every) * every, math.floor(hi) + 1, every):
         out.append(f'<line x1="{X(v):.1f}" x2="{X(v):.1f}" y1="16" y2="{base:.1f}" '
                    f'stroke="{GRID}"/><text x="{X(v):.1f}" y="11" fill="{DIM}" '
                    f'font-size="9.5" text-anchor="middle" font-family="{esc(MONO)}">'
@@ -1987,7 +2022,8 @@ def result_svg(r, others, edge, marks=(), width=560):
            f'fill="{BAD}" fill-opacity=".07"/>',
            f'<rect x="{X(-edge):.1f}" y="24" width="{X(-1) - X(-edge):.1f}" height="42" '
            f'fill="{BAD}" fill-opacity=".14"/>']
-    for v in range(math.ceil(lo), math.floor(hi) + 1):
+    every = r_step(lo, hi, width - 2 * pad)
+    for v in range(math.ceil(lo / every) * every, math.floor(hi) + 1, every):
         out.append(f'<line x1="{X(v):.1f}" x2="{X(v):.1f}" y1="24" y2="66" stroke="{GRID}"/>'
                    f'<text x="{X(v):.1f}" y="82" fill="{DIM}" font-size="10" text-anchor="middle" '
                    f'font-family="{esc(MONO)}">{v:+d}</text>')
@@ -2027,19 +2063,34 @@ def hold_svg(marks, spans, width=560):
     spans: [(x from, x to, colour)] the stretches at risk and at breakeven."""
     pad = 22
     X = lambda f: pad + f * (width - 2 * pad)
-    out = [f'<svg class="hold" viewBox="0 0 {width} 66" width="100%" role="img" '
-           f'aria-label="time in the market">',
-           f'<line x1="{pad}" x2="{width - pad}" y1="30" y2="30" stroke="{AXIS}" stroke-width="2"/>']
+    out = [f'<line x1="{pad}" x2="{width - pad}" y1="30" y2="30" stroke="{AXIS}" stroke-width="2"/>']
     for a, b, colour in spans:
         out.append(f'<line x1="{X(a):.1f}" x2="{X(b):.1f}" y1="30" y2="30" stroke="{colour}" '
                    f'stroke-opacity=".75" stroke-width="2"/>')
+    # A mark nearer to an earlier one than the width of their words steps out
+    # of the line of words: its word goes on a row above and its hour on a row
+    # below, and the hour is left out when it is the same one.
+    placed, top, bottom = [], 0, 66        # placed: (left, right, when)
     for f, word, when, colour in marks:
         anchor = "start" if f < 0.08 else "end" if f > 0.92 else "middle"
+        wide = max(len(word), len(when)) * 6.0
+        left = X(f) - {"start": 0, "middle": wide / 2, "end": wide}[anchor]
+        near = [p for p in placed if left < p[1] + 4 and p[0] < left + wide + 4]
+        word_y, when_y = (2, 66) if near else (15, 54)
         out.append(f'<circle cx="{X(f):.1f}" cy="30" r="5" fill="{SURFACE}" stroke="{colour}" '
-                   f'stroke-width="2"/><text x="{X(f):.1f}" y="15" fill="{INK2}" font-size="10.5" '
-                   f'text-anchor="{anchor}">{esc(word)}</text><text x="{X(f):.1f}" y="54" '
-                   f'fill="{DIM}" font-size="10" text-anchor="{anchor}" '
-                   f'font-family="{esc(MONO)}">{esc(when)}</text>')
+                   f'stroke-width="2"/><text x="{X(f):.1f}" y="{word_y}" fill="{INK2}" font-size="10.5" '
+                   f'text-anchor="{anchor}">{esc(word)}</text>')
+        if not any(p[2] == when for p in near):
+            out.append(f'<text x="{X(f):.1f}" y="{when_y}" '
+                       f'fill="{DIM}" font-size="10" text-anchor="{anchor}" '
+                       f'font-family="{esc(MONO)}">{esc(when)}</text>')
+            bottom = max(bottom, when_y + 4)
+        if near:
+            top = -13
+        else:
+            placed.append((left, left + wide, when))
+    out.insert(0, f'<svg class="hold" viewBox="0 {top} {width} {bottom - top}" width="100%" '
+                  f'role="img" aria-label="time in the market">')
     out.append("</svg>")
     return "".join(out)
 

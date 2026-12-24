@@ -119,12 +119,17 @@ def trade_shots(root, trade_id, carry=True, pictures=True):
                  f"/shot/{trade_id}", carry, pictures)
 
 
+# the pattern of server.py, which this module does not import: any other
+# `![](...)` is a line the owner typed, and the document shows it as text
+_IMAGE_IN_TEXT = re.compile(r"!\[\]\((shots[/\\][^)]+)\)")
+
+
 def shot_names(t):
     """Every picture a trade holds, in the order the document draws them."""
     names = [n for block in t.idea for n in block.images]
     names += list(t.exit_images)
-    names += re.findall(r"!\[\]\(([^)]+)\)", t.updates)
-    names += re.findall(r"!\[\]\(([^)]+)\)", t.conclusions)
+    names += _IMAGE_IN_TEXT.findall(t.updates)
+    names += _IMAGE_IN_TEXT.findall(t.conclusions)
     return names
 
 
@@ -213,7 +218,7 @@ def doc_with_shots(text, shots):
     def draw(m):
         return shots.img(m.group(1)) or ""
     return _BOLD.sub(r"<strong>\1</strong>",
-                     re.sub(r"!\[\]\(([^)]+)\)", draw, esc(text))).replace("\n", "<br>")
+                     _IMAGE_IN_TEXT.sub(draw, esc(text))).replace("\n", "<br>")
 
 
 def doc_tile(name, value, sub="", cls=""):
@@ -358,7 +363,8 @@ def trade_facts(root, j, t, rules=True):
             ("style", esc(t.style)),
             ("entry TF", esc(t.entry_tf)),
             ("execution", esc(", ".join(t.execution) or "-")),
-            ("risk", f"{t.risk:g}%"),
+            # the percent as it is kept, the way every page of the journal prints it
+            ("risk", f"{store._number_to_text(t.risk)}%"),
             ("entry", esc(day_text(t.opened, t.opened_time))),
             ("exit", esc(day_text(t.closed, t.closed_time))),
             ("result", esc(t.result or "position open")),
@@ -456,7 +462,7 @@ def plan_shot_names(k):
     """Every picture a plan holds, in the order the document draws them."""
     names = [n for block in k.analysis for n in block.images]
     for text in (k.plan, k.updates, k.review):
-        names += re.findall(r"!\[\]\(([^)]+)\)", text)
+        names += _IMAGE_IN_TEXT.findall(text)
     return names
 
 

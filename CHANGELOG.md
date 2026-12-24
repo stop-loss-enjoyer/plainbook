@@ -2,6 +2,139 @@
 
 What changed and why. Newest first.
 
+## v1.16.0, 24.12.2026
+
+- **Two saves at the same moment are both kept.** Forms sent together, from
+  two tabs or by a double click, could write over each other while every page
+  said it was saved. Saves now go one after another.
+- **A double click writes one record.** The same form sent twice, or sent again
+  after Back with nothing changed, answers **Already saved, not written twice**
+  and leads to the record. It covers a new trade, plan, note, playbook and
+  account, their edits, a close of a trade, an update, a review, and money in
+  and out. A record deleted since is written again; its screenshots have to be
+  pasted once more.
+- **A screenshot no longer goes missing after a second save.** A double click
+  on the Save of a note, a plan or a playbook could drop a pasted one from the
+  record, and so could Back, one more change and Save, on any form, or a form
+  left open in a second tab. The double click is now one save; the others are
+  refused with the reason when the screenshots of the record have changed since
+  the form was opened. In the review of a playbook, a screenshot whose line you deleted
+  stays while its thumbnail does.
+- **A page opened right after a save shows it.** For half a second a trade just
+  opened could be answered with "No such trade" when several saves ran at once.
+- **A balance correction leaves the trades of the same day alone.** Corrected
+  after a trade was closed, the balance at its entry and its R changed. Today's
+  correction now counts from the moment it is made, so a trade entered earlier
+  that day with its hour keeps its R; one with no hour still moves. Corrections
+  already written are left as they are.
+- **Editing a trade no longer picks a setup for it.** A trade tied to a
+  playbook later, with no ticks and no setup, or one the playbook has since
+  renamed, was given the first setup by any save of its form, and its R went into the row of that setup.
+- **Ticks survive a refused save.** Rules ticked for a trade that had none were
+  dropped without a word when the save was refused for something else and sent
+  again after Back.
+- **A picture linked as `shots\name.png` or `./shots/name.png` stays.** The
+  first is how Windows wrote it before 1.7; the next save of such a record
+  could drop the picture.
+- **The import no longer drops trades that look alike.** With no id column, two
+  trades of one pair, day and PnL in one table, such as two stops of the same
+  size, came in as one in 1.15.0. Only a row equal in everything is a repeat
+  now, and the numbers of the rows left out are printed. If you imported a table
+  with 1.15.0, run the same import again: it writes the rows that were dropped.
+- **`--decimal-comma` refuses what it cannot be sure of.** `1.234` alone, which
+  such a table may mean as a thousand, and `1,234.50` were read a thousand times
+  too small without a word.
+- **A trailing floor is right when the deposit and the first trade share a
+  day.** A deposit with an hour could leave the floor lower than your firm has
+  it, by the loss of that first trade.
+- **The days of a prop firm are counted right across a clock change.** Where the
+  firm's day starts near the midday or the midnight of your journal, two days
+  could count as one, and a loss written with no hour stood in the daily limit
+  of two days. A date with no hour now belongs to the firm's day that holds its
+  noon.
+- **An account whose rules have nothing to be measured from says so.** Opened at
+  0 with its deposit dated after the first trade, it lost its percent limit
+  without a word and showed a floor of 0.
+- **A card or a week copied by hand opens and can be saved**, with the notice on
+  top; it answered "This record could not be read".
+- **A typed `![](http://...)` stays in every text.** Conclusions, updates, plans
+  and reviews lost such a line on the next save.
+- **A playbook with a rule that ends in `*` saves.** The form refused it as a
+  change of the rules, or dropped the star.
+- **A year typed as 0026 or 9999 is refused by the forms**, which name the
+  field: such a date took Reports and Statistics down. A file that holds a
+  mistyped early year is still read, and Reports opens beside it.
+- **A risk of hundreds of digits is refused.** It was saved as a trade that no
+  page could read again.
+- **Every unreadable original of a report is kept.** A second one is saved as
+  `.md.bak-2` beside the first; it used to be lost on the rebuild.
+- **Clearer words.** `check_journal.py` says LOOK AT about a trade closed with
+  no exit date, where it said NO R. A new account whose id differs from an
+  existing one only in capitals is told that it already exists.
+- **The downloaded files carry Python 3.14**, where Windows and macOS had
+  stayed on an old 3.12 that no longer got every security fix. With it the
+  Windows file needs Windows 10 or newer and the macOS files need macOS 10.15
+  or newer; on an older system, run the journal from the source with Python
+  3.10 to 3.12. The Linux file needs glibc 2.35, as before.
+- **README and INSTALL say it as it is**: how to update each kind of install,
+  which Python a Mac needs, how a weekly card counts its trades and what other
+  journals offer for free.
+- **The page on PyPI no longer opens with a dead link.**
+- **Saving a trade keeps every digit of its prices.** A price of more than
+  ten digits came back rounded from a save that changed nothing, and the CSV
+  and the closing form carried it rounded too.
+- **A new daily card offers the PnL of the day to the cent**, where a day of
+  0.1 and 0.2 was offered, and saved, as 0.30000000000000004.
+- **A playbook limit typed with its unit works.** A loss per week typed as
+  `3R` used to switch the line off without a word; it now counts as 3, and so
+  does `-3R`. A new value that is no number is refused for the limits on trades
+  per week and month, loss per week and positions open; words a playbook
+  already holds stay and are shown as written.
+- **`10,000` in a field of money is refused by name.** It was saved as 10. A
+  comma before exactly three digits can be read two ways, so the form asks for
+  the digits alone; `12,5`, `0,125` and the prices of yen pairs are read as
+  before.
+- **A bare risk above 100 is refused.** `150` meant as money and typed without
+  its sign was a risk of 150%. Type `150$`, or `150%` if you mean it.
+- **A screenshot taken off a record goes to the trash folder**, as a file you
+  can add back. It was deleted at once.
+- **Pictures left aside by a crash are put back.** When the program was killed
+  in the middle of a save, the next save of that record could lose them all.
+- **The form of a new trade says when a limit of the firm is reached** on the
+  account picked. It refuses nothing.
+- **A max loss that only the open stops would reach says so**: **reached at
+  the stops**, as the daily limit does.
+- **Back after a refused save shows the figures of the account you picked.**
+  The line under the risk and the accounts offered for a copy were those of the
+  first account of the list.
+- **A new journal starts with plain words**: the styles swing, intraday and
+  scalp, and the execution formats market, limit and stop. Lists you have
+  edited stay as they are, and a word your trades use is still offered.
+- **The guide says how a payout and a deposit move a trailing floor.**
+- **Another program on the port is no longer taken for your journal.** A start
+  that finds the port held by something that is not Plainbook says so and
+  stops with an error; a backup file opened with the journal is never sent to
+  it.
+- **`--help` and `--version`** print and leave, where they started the server.
+  The address and the records folder are printed at once when the output goes
+  to a file.
+- **Back after a refused save keeps the pair**, on the forms of a trade and of
+  a plan, and the Prices fold opens on what you typed into it.
+- **A new trade asks for an account first** when there is none, before you
+  have typed anything, and **an empty plan is not saved**.
+- **The forms say a little more.** The risk field reads *risk, % or money as
+  150$*, the stop is the *stop, as planned*, with a line on what to do when
+  you move it, and the undo of Breakeven is called **Undo breakeven**.
+- **On the Accounts tab only the rule near or at its limit is coloured**, not
+  every line under it.
+- **The charts read.** The marks of the trade timeline no longer print over
+  each other, the equity axis no longer repeats a figure, a very large R gets
+  a coarser scale, and the curve of a single account keeps readable figures on
+  a narrow window.
+- **The weekly square of the Cards tab is not cut** on a narrow window.
+- A shared trade prints its risk as the journal keeps it, and a selection of
+  one trade says *trade*.
+
 ## v1.15.0, 10.11.2026
 
 - **The daily loss limit counts what your firm counts.** Two boxes in the

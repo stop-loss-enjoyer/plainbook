@@ -122,6 +122,13 @@ class ShareCase(unittest.TestCase):
         self.assertIsNotNone(r)
         self.assertIn(f"{r:+.2f}", without_pictures(self.document()))
 
+    def test_the_risk_is_the_percent_as_it_is_kept(self):
+        """A sum typed as the risk is kept as a long percent, and six digits
+        of it print as another number."""
+        t = replace(self.t, risk=1.249992)
+        text = share.trade_document(self.root, self.j, t, self.book)
+        self.assertIn("1.249992%", without_pictures(text))
+
     def test_no_money_leaves_with_it(self):
         """The point of the whole module: a document says R and never a sum."""
         text = without_pictures(self.document())

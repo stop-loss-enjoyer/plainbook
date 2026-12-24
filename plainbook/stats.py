@@ -12,6 +12,8 @@ import statistics
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from .model import LIMITS
+
 
 # Below this many decided trades a winrate is a coincidence and not a rate:
 # one trade is 100% or 0%, three trades move by a third at a time. The figure
@@ -570,9 +572,18 @@ def breakeven_split(journal, trades):
     return b
 
 
+# the limits that do nothing but light the frame of a new trade
+FUSES = ("max per week", "max per month", "weekly loss limit", "open at once")
+
+
 def _figure(limits, key):
+    """The number of a limit, typed with its unit of the form or without."""
+    text = str(limits.get(key, "")).strip().lower().replace(",", ".")
+    for name, _, unit in LIMITS:
+        if name == key and unit:
+            text = text.removesuffix(unit.lower())
     try:
-        x = float(str(limits.get(key, "")).replace(",", "."))
+        x = float(text)
     except ValueError:
         return None
     return x if math.isfinite(x) else None
@@ -599,6 +610,7 @@ def frame(journal, playbook, now=None):
         rows.append(("trades this month", count, n, count >= n))
     n = _figure(limits, "weekly loss limit")
     if n is not None:
+        n = abs(n)          # "-3R" is the same loss as "3R"
         r = sum(journal.r(t.id) or 0.0 for t in own
                 if not t.is_open and t.closed and week(t.closed) == this_week)
         rows.append(("R this week", r, -n, r <= -n))
@@ -972,7 +984,7 @@ def period_key(day, group):
         return week(day)
     if group == "quarter":
         return quarter(day)
-    return f"{day:%Y-%m}"
+    return month(day)
 
 
 # \Z and not $: $ lets a newline at the end through, and a key taken from
@@ -1061,16 +1073,22 @@ def by_period(journal, trades, group="month"):
 
 def months(trades):
     """Months as 'YYYY-MM' by the entry, oldest first: what the list filters by."""
-    return sorted({f"{t.opened:%Y-%m}" for t in trades})
+    return sorted({month(t.opened) for t in trades})
 
 
 def closing_months(trades):
     """Months as 'YYYY-MM' by the exit, oldest first: what a report is built for."""
-    return sorted({f"{t.closed:%Y-%m}" for t in trades if not t.is_open and t.closed})
+    return sorted({month(t.closed) for t in trades if not t.is_open and t.closed})
+
+
+def month(date):
+    """`%Y` prints the year 26 as 26 on Python 3.10 and as 0026 later, and a
+    key of two digits names no period."""
+    return f"{date.year:04d}-{date.month:02d}"
 
 
 def quarter(date):
-    return f"{date.year}-Q{(date.month - 1) // 3 + 1}"
+    return f"{date.year:04d}-Q{(date.month - 1) // 3 + 1}"
 
 
 def week(date):

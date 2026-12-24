@@ -142,6 +142,65 @@ class EquityMarksCase(unittest.TestCase):
         self.assertNotEqual(words["entry"][1], words["exit"][1])
 
 
+class HoldMarksCase(unittest.TestCase):
+    """The timeline of a trade: marks nearer than their words are wide."""
+
+    def texts(self, svg):
+        return {w: float(y) for y, w in re.findall(
+            r'<text x="[^"]+" y="([^"]+)"[^>]*>([^<]+)</text>', svg)}
+
+    def test_a_stop_moved_at_once_stands_a_row_above_the_entry(self):
+        svg = H.hold_svg([(0.0, "entry", "01.12 09:00", "#aaa"),
+                          (0.01, "stop to entry", "01.12 09:05", "#fa0"),
+                          (1.0, "exit", "03.12 10:00", "#f00")], [], width=560)
+        at = self.texts(svg)
+        self.assertNotEqual(at["entry"], at["stop to entry"])
+        self.assertNotEqual(at["01.12 09:00"], at["01.12 09:05"])
+        self.assertEqual(at["entry"], at["exit"])
+        top = float(re.search(r'viewBox="0 (-?\d+) ', svg).group(1))
+        self.assertLess(top, 0)          # room for the row above
+
+    def test_one_hour_is_written_once(self):
+        svg = H.hold_svg([(0.0, "entry", "01.12", "#aaa"),
+                          (0.0, "stop to entry", "01.12", "#fa0")], [])
+        self.assertEqual(svg.count(">01.12</text>"), 1)
+
+    def test_marks_far_apart_are_drawn_as_before(self):
+        svg = H.hold_svg([(0.0, "entry", "01.12", "#aaa"),
+                          (0.5, "stop to entry", "02.12", "#fa0"),
+                          (1.0, "exit", "03.12", "#f00")], [])
+        self.assertIn('viewBox="0 0 560 66"', svg)
+        at = self.texts(svg)
+        self.assertEqual(at["entry"], at["stop to entry"])
+
+
+class CrowdedAxisCase(unittest.TestCase):
+    def test_an_equity_axis_under_a_unit_names_each_figure_once(self):
+        day = datetime(2026, 1, 1)
+        pts = [(day, 10000.0, None), (day + timedelta(days=1), 10001.25, None)]
+        svg = H.equity_svg([("acc", "#fff", pts)], width=560, height=220)
+        labels = re.findall(r'text-anchor="end">([^<]+)</text>', svg)
+        self.assertEqual(len(labels), len(set(labels)), labels)
+        self.assertGreater(len(labels), 0)
+
+    def r_figures(self, svg):
+        return [int(v) for v in re.findall(r'>([+-]\d+|\+0)</text>', svg)]
+
+    def test_a_large_r_is_written_in_coarser_steps(self):
+        dots = [(-1.0, "Lose", 0, "", "x"), (27.0, "Win", 0, "", "y")]
+        for svg in (H.r_line_svg(dots, [1.0, None], [1.0, None]),
+                    H.result_svg(27.0, [(-1.0, "Lose")], 1.2)):
+            figures = self.r_figures(svg)
+            self.assertIn(0, figures)
+            steps = {b - a for a, b in zip(figures, figures[1:])}
+            self.assertEqual(len(steps), 1, figures)
+            self.assertIn(steps.pop(), (2, 5))
+
+    def test_an_ordinary_r_axis_keeps_every_figure(self):
+        figures = self.r_figures(H.result_svg(2.0, [], 1.2))
+        self.assertEqual(figures, list(range(-1, 4)))
+
+
 class LongJournalChartsCase(unittest.TestCase):
     def test_a_balance_of_nine_digits_keeps_its_first_ones(self):
         """The labels of the grid end six pixels left of the plot and run

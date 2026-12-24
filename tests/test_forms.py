@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(TESTS))
 sys.path.insert(0, TESTS)
 
 from formpost import form_fields
-from plainbook import store
+from plainbook import share, store
 from plainbook.model import IdeaBlock, Account, Plan, Playbook, Rule, Setup, Trade
 
 PNG = bytes.fromhex(
@@ -258,6 +258,74 @@ class FormsCase(unittest.TestCase):
         self.assertIsNone(t.exit_deviations)
         self.assertEqual((t.playbook_version, t.deviations, t.reasons),
                          ("1.0", [2], {2: "took it anyway"}))
+
+    # --- a line that looks like a picture and is not one ---
+    LINK = "one\n![](http://x.com/a.png)\nend"
+
+    def bytes_of(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def test_a_typed_link_stays_in_every_text(self):
+        t = self.trade("2026-08-29-27-eurusd", conclusions=self.LINK,
+                       updates=f"**2026-08-29 18:00**: {self.LINK}")
+        plan = Plan(id="2026-08-27-gbpusd", title="Links", pair="GBPUSD",
+                    day=datetime(2026, 8, 27), plan=self.LINK, review=self.LINK,
+                    updates=f"**2026-08-27 18:00**: {self.LINK}")
+        store.save_plan(self.root, plan)
+        store.save_playbook(self.root, Playbook(
+            id="links", name="Links", styles=["swing"], version="1.0",
+            setups=[Setup(rules=[Rule(1, "One")])],
+            review=f"**2026-08-27 18:00**: {self.LINK}"))
+        for form, file in (
+                (f"/edit/{t.id}", os.path.join(store.trade_dir(self.root, t.id), "trade.md")),
+                (f"/plan/{plan.id}/edit",
+                 os.path.join(store.plan_dir(self.root, plan.id), "plan.md")),
+                ("/playbook/links/edit",
+                 os.path.join(store.playbook_dir(self.root, "links"), "playbook.md"))):
+            with self.subTest(form=form):
+                before = self.bytes_of(file)
+                self.assertIn(b"http://x.com/a.png", before)
+                self.post(form, self.form(form))
+                self.assertEqual(self.bytes_of(file), before)
+        html = self.get(f"/trade/{t.id}")
+        self.assertIn("![](http://x.com/a.png)", html)
+        self.assertNotIn(f"/shot/{t.id}/a.png", html)
+        # the shared document shows the line as it was typed too
+        self.assertNotIn("http://x.com/a.png", share.shot_names(self.load(t.id)))
+        self.assertNotIn("http://x.com/a.png", share.plan_shot_names(plan))
+        shots = share.trade_shots(self.root, t.id)
+        self.assertIn("![](http://x.com/a.png)", share.doc_with_shots(self.LINK, shots))
+
+    def test_a_picture_of_the_record_is_found_under_either_slash(self):
+        text = "![](shots/a.png)\n![](shots\\b.png)\n![](http://x.com/c.png)"
+        self.assertEqual(self.S.conclusion_images(text), ["shots/a.png", "shots\\b.png"])
+
+    # --- a star in the words of a rule ---
+    def test_a_rule_that_ends_with_a_star_is_saved_untouched(self):
+        file = os.path.join(store.playbook_dir(self.root, "star"), "playbook.md")
+        store.save_playbook(self.root, Playbook(
+            id="star", name="Star", styles=["swing"], version="1.0",
+            setups=[Setup(rules=[Rule(1, "Risk one percent*"),
+                                 Rule(2, "Risk", "the whole rule")])]))
+        self.trade("2026-08-26-01-eurusd", playbook="star", setup="",
+                   deviations=[], exit_deviations=None, reasons={})
+        before = self.bytes_of(file)
+        for _ in range(2):
+            self.post("/playbook/star/edit", self.form("/playbook/star/edit"))
+            self.assertEqual(self.bytes_of(file), before)
+
+    def test_a_rule_typed_only_as_the_whole_rule_keeps_its_stars(self):
+        rules = lambda short, detail: self.S.rule_pairs(
+            {"r": [short], "r_detail": [detail]}, "r")
+        for typed, kept in (("only detail*", "only detail*"),
+                            ("*both ends*", "both ends*")):
+            [(short, detail)] = rules("", typed)
+            self.assertEqual((short, detail), (kept, ""))
+            self.assertEqual(rules(short, detail), [(kept, "")])      # and the next save
+        self.assertEqual(rules("Risk*", "the whole rule"), [("Risk", "the whole rule")])
+        self.assertEqual(rules("**", "the whole rule"), [("the whole rule", "")])
+        self.assertEqual(rules("", ""), [])
 
 
 if __name__ == "__main__":
