@@ -582,7 +582,7 @@ def build(root, journal, period, conclusions=None, problems=None):
     tmp = file + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(mdfile.dump(head, to_markdown(r, journal, text)))
-    os.replace(tmp, file)
+    store.replace(tmp, file)
     return file
 
 

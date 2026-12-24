@@ -31,6 +31,7 @@ import pickle
 import re
 import shutil
 import threading
+import time
 import unicodedata
 from datetime import datetime, timedelta
 
@@ -905,6 +906,21 @@ def text_to_week(text):
 
 # --- files -----------------------------------------------------------------
 
+def replace(src, dst):
+    """`os.replace` that waits out a reader. Windows refuses to move a file or
+    a folder while anybody has it open, a page being drawn or an antivirus
+    for a few milliseconds, and the save stopped with an error over it. One
+    held for longer is refused as before."""
+    tries = 40 if os.name == "nt" else 1
+    for left in range(tries - 1, -1, -1):
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.05)
+
+
 def _write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     # a name of its own per write, so a form sent twice at once does not
@@ -917,7 +933,7 @@ def _write(path, text):
         # after a save must not wake up with an empty record
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)          # atomic: the server never reads a half file
+    replace(tmp, path)             # atomic: the server never reads a half file
 
 
 def _read(path):
@@ -1108,7 +1124,7 @@ def rename_trade(root, t, new_id):
     src, dst = trade_dir(root, t.id), trade_dir(root, new_id)
     if os.path.exists(dst):
         raise FileExistsError(f"a trade {new_id} already exists")
-    os.rename(src, dst)
+    replace(src, dst)
     t.id = new_id
     return t
 

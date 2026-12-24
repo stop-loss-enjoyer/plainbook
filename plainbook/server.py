@@ -4015,7 +4015,7 @@ def settle_shots(folder):
     it: a save that found no folder took every picture for gone, and the swap
     then removed the only copy."""
     if os.path.isdir(folder + ".old") and not os.path.isdir(folder):
-        os.replace(folder + ".old", folder)
+        store.replace(folder + ".old", folder)
 
 
 # what the system itself drops into a folder of pictures
@@ -4066,8 +4066,8 @@ def swap_folder(fresh, folder):
     settle_shots(folder)
     drop_folder(old)
     if os.path.isdir(folder):
-        os.replace(folder, old)
-    os.replace(fresh, folder)
+        store.replace(folder, old)
+    store.replace(fresh, folder)
     drop_folder(old)
 
 

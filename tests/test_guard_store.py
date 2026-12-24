@@ -76,6 +76,27 @@ class Writing(_Root):
                 t.join()
         self.assertEqual(len(set(seen)), 2)
 
+    def test_a_save_on_windows_waits_for_a_reader(self):
+        """A file somebody is reading cannot be replaced there: one let go in
+        time is written, one held on is an error as before, and elsewhere the
+        first refusal is a real one."""
+        for system, refusals, written in (("nt", 3, True), ("nt", 1000, False),
+                                          ("posix", 1, False)):
+            with self.subTest(system=system, refusals=refusals):
+                asked = []
+
+                def held(a, b):
+                    asked.append(a)
+                    if len(asked) <= refusals:
+                        raise PermissionError(5, "Access is denied")
+                with mock.patch("os.replace", held), mock.patch("os.name", system), \
+                        mock.patch.object(store.time, "sleep"):
+                    if written:
+                        store.replace("a", "b")
+                    else:
+                        self.assertRaises(PermissionError, store.replace, "a", "b")
+                self.assertEqual(len(asked), {3: 4, 1000: 40, 1: 1}[refusals])
+
     def test_a_report_that_fails_to_build_keeps_its_conclusions(self):
         """They are the one thing in the file that cannot be worked out again."""
         j = Journal({"a": account()}, [], [])
